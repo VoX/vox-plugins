@@ -34,8 +34,12 @@ Unknown reset times remain JSON `null`. Z.ai messages with naive timestamps do
 not imply a timezone; existing explicitly zoned reset parsing remains unchanged.
 
 A successful main-session `Stop` runs `usage_state.py --success` and clears the
-quota marker. Session shutdown, subagent stops, ordinary tool activity and the
-passing of a reset time do not clear it. A deadline is display information,
+quota marker. So does the first main-session `PreToolUse` after the block
+(`usage_state.py --progress`, 0.8.9): a tool call means a model request came back,
+so the account is working again. Without it, a long first turn after recovery
+showed the alarm for its whole length. The hook runs Python only when the marker
+exists. Session shutdown, subagent stops and tool hooks, `UserPromptSubmit` (it
+fires before any model request) and the passing of a reset time do not clear it. A deadline is display information,
 not proof that every usage bucket has recovered. If the reset hint is not
 explicitly zoned, the status stays generic instead of guessing a time.
 

@@ -884,8 +884,9 @@ let firstPendingAt = 0                   // epoch ms the current un-published ba
 // An explicit status file pins the custom status (e.g. auto-DND at high usage). Outranked by the
 // auth alarm below, since that one means the bot cannot work at all rather than merely being busy.
 const PRESENCE_STATUS_FILE = join(STATE_DIR, '.presence-status')
-// Written by StopFailure(rate_limit), cleared ONLY by a successful main Stop.
-// Separate from manual pins so a normal tool/start hook cannot hide exhaustion.
+// Written by StopFailure(rate_limit), cleared by a successful main Stop or the first main-session
+// PreToolUse after it (a tool call proves a model request succeeded; usage_state.py --progress).
+// Separate from manual pins so a start hook or a subagent cannot hide exhaustion.
 const PRESENCE_USAGE_LIMIT_FILE = join(STATE_DIR, USAGE_LIMIT_FILE)
 function readUsageLimitState() {
   try {

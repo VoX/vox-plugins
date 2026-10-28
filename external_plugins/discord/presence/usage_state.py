@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Synchronous quota marker hook; no timers, model calls, or network access.
 
-Invoke with --failure (StopFailure) or --success (Stop), passing hook JSON on
-stdin. Only the three documented directory environment variables are read.
+Invoke with --failure (StopFailure), --success (Stop) or --progress
+(main-session PreToolUse: proof that a model request succeeded after the block),
+passing hook JSON on stdin. Only the three documented directory environment variables are read.
 The injectable process tree and clock are Python-only test seams, not CLI flags.
 """
 
@@ -315,6 +316,12 @@ def handle_event(mode, event, state_dir, *, proc_root=Path("/proc"),
     elif mode == "--success":
         if event.get("hook_event_name") != "Stop" or event.get("error") not in (None, ""):
             return False
+    elif mode == "--progress":
+        # A main-session PreToolUse means a model request after the block came
+        # back with a tool call, i.e. the account is working again. Without this
+        # a long turn after recovery kept the alarm up until that turn's Stop.
+        if event.get("hook_event_name") != "PreToolUse":
+            return False
     else:
         return False
     state_dir = Path(state_dir)
@@ -326,7 +333,7 @@ def handle_event(mode, event, state_dir, *, proc_root=Path("/proc"),
     if not is_main_session(state_dir, session_id=session_id, sessions_dir=sessions_dir,
                            proc_root=proc_root, start_pid=start_pid):
         return False
-    if mode == "--success":
+    if mode in ("--success", "--progress"):
         try:
             (state_dir / MARKER).unlink()
         except FileNotFoundError:
@@ -345,7 +352,7 @@ def handle_event(mode, event, state_dir, *, proc_root=Path("/proc"),
 
 def main():
     # Deliberately no process-root/PID/clock overrides in the production CLI.
-    if len(sys.argv) != 2 or sys.argv[1] not in ("--failure", "--success"):
+    if len(sys.argv) != 2 or sys.argv[1] not in ("--failure", "--success", "--progress"):
         return 0
     event = read_event(sys.stdin.buffer)
     if event is None:

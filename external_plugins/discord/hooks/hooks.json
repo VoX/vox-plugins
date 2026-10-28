@@ -4,6 +4,7 @@
       { "hooks": [ { "type": "command", "command": "bash \"${CLAUDE_PLUGIN_ROOT}\"/presence/presence-status.sh --start '🐾 working…'" } ] }
     ],
     "PreToolUse": [
+      { "matcher": "*", "hooks": [ { "type": "command", "command": "bash -c 'm=\"${DISCORD_STATE_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/channels/discord}/.presence-usage-limit.json\"; [ -e \"$m\" ] || exit 0; exec python3 \"$0\" --progress' \"${CLAUDE_PLUGIN_ROOT}\"/presence/usage_state.py" } ] },
       { "matcher": "^(Read|WebFetch|mcp__(plugin_)?(discord|slack)(_(discord|slack))?__download_attachment)$", "hooks": [ { "type": "command", "command": "bash \"${CLAUDE_PLUGIN_ROOT}\"/presence/presence-status.sh '📖 reading…'" } ] },
       { "matcher": "Grep|Glob|WebSearch", "hooks": [ { "type": "command", "command": "bash \"${CLAUDE_PLUGIN_ROOT}\"/presence/presence-status.sh '🔍 searching…'" } ] },
       { "matcher": "Edit|Write|MultiEdit|NotebookEdit", "hooks": [ { "type": "command", "command": "bash \"${CLAUDE_PLUGIN_ROOT}\"/presence/presence-status.sh '✏️ editing…'" } ] },

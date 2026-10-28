@@ -146,4 +146,12 @@ test('hook declarations wire only rate-limit failure and successful main Stop, n
   expect(hooks.Stop[0].hooks.some((h: any) => h.command.includes('usage_state.py --success'))).toBe(true)
   expect(hooks.Stop[0].hooks.some((h: any) => h.command.includes('presence-status.sh --idle'))).toBe(true)
   expect(JSON.stringify(hooks.SessionEnd)).not.toContain('usage_state.py --success')
+  // main-session PreToolUse (any tool) clears a stale alarm; it runs Python only when the marker exists
+  const progress = hooks.PreToolUse.filter((e: any) => JSON.stringify(e).includes('usage_state.py'))
+  expect(progress).toHaveLength(1)
+  expect(progress[0].matcher).toBe('*')
+  expect(progress[0].hooks[0].command).toContain('--progress')
+  expect(progress[0].hooks[0].command).toContain('.presence-usage-limit.json')
+  for (const name of ['UserPromptSubmit', 'PostCompact', 'SessionEnd', 'SubagentStop'])
+    expect(JSON.stringify(hooks[name] ?? [])).not.toContain('--progress')
 })

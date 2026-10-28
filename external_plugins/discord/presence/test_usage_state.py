@@ -144,6 +144,26 @@ class UsageStateTests(unittest.TestCase):
             self.assertIsNone(hook.parse_zai_code({"error_details": details}))
         self.assertIsNone(hook.parse_zai_code({"last_assistant_message":
             "API Error: Request limited (429) · [1310][message][provider]"}))
+    def test_progress_main_pretooluse_clears_marker(self):
+        progress = {"hook_event_name": "PreToolUse", "session_id": "main-session_123", "tool_name": "Bash"}
+        self.assertTrue(self.handle())
+        self.assertTrue(self.marker.exists())
+        self.assertTrue(self.handle("--progress", progress))
+        self.assertFalse(self.marker.exists())
+        self.assertTrue(self.handle("--progress", progress))  # idempotent, no marker
+
+    def test_progress_needs_main_session_pretooluse(self):
+        progress = {"hook_event_name": "PreToolUse", "session_id": "main-session_123", "tool_name": "Bash"}
+        for name in ("UserPromptSubmit", "PostToolUse", "SessionStart", "SessionEnd", "Stop", "StopFailure"):
+            with self.subTest(name=name):
+                self.assert_preserved("--progress", dict(progress, hook_event_name=name))
+        for agent in ("subagent-1", " ", 123):
+            with self.subTest(agent=agent):
+                self.assert_preserved("--progress", dict(progress, agent_id=agent))
+        self.assert_preserved("--progress", dict(progress, session_id="other-session"))
+        self.process(400, 100, "/opt/claude")  # nested Claude under main
+        self.process(500, 400, "/bin/bash")
+        self.assert_preserved("--progress", progress, start=500)
 
     def test_permissions_even_when_replacing_permissive_marker(self):
         self.seed()
