@@ -2146,3 +2146,32 @@ export function formatReactionRows(rows: readonly ReactionRowInput[]): string {
     return `reaction[${i}] emoji=${r.emoji} count=${r.count}${r.me ? ' me=true' : ''}${users}`
   }).join('\n')
 }
+
+// --- /login URL extraction ------------------------------------------------------------------------
+
+/** Strip ANSI CSI and OSC-8 hyperlink escapes so the URL can be matched in plain text. */
+export function stripAnsi(s: string): string {
+  return s.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/\x1b\]8;[^\x07\x1b]*(\x07|\x1b\\)?/g, '')
+}
+
+/**
+ * The authorization URL from `claude auth login` output, or ''.
+ *
+ * The TUI emits the URL twice — once inside an OSC-8 hyperlink opener, once as visible text — and
+ * stripAnsi deletes the opener whole, so exactly one copy survives to be matched. The format is NOT
+ * a contract: up to ~2.1.33x it was `https://claude.com/…?…&state=<x>` (and this matcher required
+ * that), from 2.1.336 it is `https://claude.ai/oauth/authorize?<opaque>` with no `state=` at all —
+ * which made every /login fail with "did not produce an authorization URL in time" while the URL sat
+ * right there in the tail. So match any claude.ai / claude.com URL and end it at whitespace.
+ */
+export function extractLoginUrl(out: string): string {
+  const stripped = stripAnsi(out)
+  const m = stripped.match(/https:\/\/claude\.(?:ai|com)\/[^\s\x07\x1b"'<>]+/)
+  if (!m || m.index === undefined) return ''
+  // Nothing anchors the URL's right-hand end, so a buffer caught mid-write matches a PREFIX of it and
+  // yields a link that dies at Anthropic — silently, from the owner's side. If the match runs to the
+  // end of what we have, we are mid-chunk: wait for more. The real stream always continues with
+  // "\r\nPaste code here if prompted > ", so this costs nothing.
+  if (m.index + m[0].length >= stripped.length) return ''
+  return m[0]
+}

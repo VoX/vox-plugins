@@ -46,7 +46,7 @@ import { snapshotGuild, applyServerSpecChecked } from './apply'
 import { USAGE_LIMIT_FILE, MAX_USAGE_STATE_BYTES, parseUsageLimitState, usageAlarmText } from './usage-presence'
 import { planRolePositions, isAdminTool } from './lib'
 import { runAdminTool, ADMIN_TOOL_DEFS, type AdminDeps } from './admin'
-import { normalizeLookupQuery, clampLookupLimit, lookupNameMatches, lookupRank, safeSlice, formatSendResult, chunk, buildEmbedFromArgs, EMBED_SCHEMA_PROPS, PRESENCE_IDLE, isIdle, composePresence, withContextPrefix, buildServerSpec, computeSpecDiff, renderSpecDiff, grantGroup, removeGroup, resolveChannelPolicy, channelAllowed, channelRefOf, channelGrantKey, groupGateVerdict, parseAccess, serializeAccess, defaultAccess, resolvePermissionReply, type Access, grantDm, removeDm, resolveById, makeTtlCache, DANGEROUS_PERMS, countDeletions, type ServerSpec } from './lib'
+import { normalizeLookupQuery, clampLookupLimit, lookupNameMatches, lookupRank, safeSlice, formatSendResult, chunk, buildEmbedFromArgs, EMBED_SCHEMA_PROPS, PRESENCE_IDLE, isIdle, composePresence, withContextPrefix, buildServerSpec, computeSpecDiff, renderSpecDiff, grantGroup, removeGroup, resolveChannelPolicy, channelAllowed, channelRefOf, channelGrantKey, groupGateVerdict, parseAccess, serializeAccess, defaultAccess, resolvePermissionReply, type Access, grantDm, removeDm, resolveById, makeTtlCache, DANGEROUS_PERMS, countDeletions, type ServerSpec, stripAnsi, extractLoginUrl } from './lib'
 
 // Opt-in gate. Plugin is inert unless VOX_PLUGINS_ENABLED=1 is set in the
 // environment (only our systemd service sets it). Fresh claude CLI sessions
@@ -2768,27 +2768,8 @@ function endLoginSession(sess: LoginSession | null = loginSession): void {
   if (loginSession === sess) loginSession = null
 }
 
-/** Strip ANSI CSI and OSC-8 hyperlink escapes so the URL can be matched in plain text. */
-function stripAnsi(s: string): string {
-  return s.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/\x1b\]8;[^\x07\x1b]*(\x07|\x1b\\)?/g, '')
-}
-
-/**
- * The authorization URL, or ''. Anchored to end at `state=…` because the TUI emits the URL twice
- * (once inside an OSC-8 hyperlink, once as visible text) — a greedy match would splice both into
- * one unusable string.
- */
-function extractLoginUrl(out: string): string {
-  const stripped = stripAnsi(out)
-  const m = stripped.match(/https:\/\/claude\.com\/[^\s\x07\x1b"']*?state=[A-Za-z0-9_-]+/)
-  if (!m || m.index === undefined) return ''
-  // `state` has no right-hand anchor, so a buffer caught mid-write matches a PREFIX of it and yields
-  // a link that dies at Anthropic with a state mismatch — silently, from the owner's side. If the
-  // match runs to the end of what we have, we are probably mid-chunk: wait for more. The real stream
-  // always continues with "\r\nPaste code here if prompted > ", so this costs nothing.
-  if (m.index + m[0].length >= stripped.length) return ''
-  return m[0]
-}
+// stripAnsi / extractLoginUrl live in lib.ts so the URL format is under test (it changed under us
+// once already: claude.com …&state=… → claude.ai/oauth/authorize?<opaque>, CLI 2.1.336).
 
 /**
  * Has the child stopped? `exitCode` alone is NOT liveness in Bun: after a signal kill it stays null

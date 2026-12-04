@@ -10,6 +10,7 @@ import {
   planRolePositions,
   resolveOrderingConstraints,
   namedOrderingConstraints,
+  stripAnsi, extractLoginUrl,
   type RawGuildState, type ServerSpec, type RolePositionInput } from './lib'
 
 describe('safeSlice', () => {
@@ -2150,5 +2151,41 @@ describe('deletionConfirmRefusal — confirm_deletions must equal the diff\'s de
     expect(deletionConfirmRefusal(additive, undefined)).toBeNull()
     expect(deletionConfirmRefusal(additive, 0)).toBeNull()
     expect(deletionConfirmRefusal(additive, 2)).toContain('but this diff deletes 0')
+  })
+})
+
+describe('extractLoginUrl', () => {
+  // Byte-for-byte shape of `script -qec 'claude auth login --claudeai'` on CLI 2.1.336 (2026-12-04),
+  // with the opaque query replaced: OSC-8 opener carrying the URL, then the visible copy in colour.
+  const NEW = 'https://claude.ai/oauth/authorize?zFAKEfakeFAKEfake-0123456789_abcdefABCDEF012345'
+  const newOut = 'Opening browser to sign in…\r\nIf the browser didn\'t open, visit:\r\n' +
+    `\x1b]8;;${NEW}\x07\x1b[94m${NEW}\x1b[39m\x1b]8;;\x07\r\nPaste code here if prompted > `
+  // The pre-2.1.336 shape this matcher was written for.
+  const OLD = 'https://claude.com/cai/oauth/authorize?code=true&client_id=abc&scope=x+y&state=St4te_-x'
+  const oldOut = `visit:\r\n\x1b]8;;${OLD}\x07${OLD}\x1b]8;;\x07\r\nPaste code here if prompted > `
+
+  test('new claude.ai format with no state= is recognised, exactly one copy', () => {
+    expect(extractLoginUrl(newOut)).toBe(NEW)
+  })
+  test('old claude.com …&state= format still works', () => {
+    expect(extractLoginUrl(oldOut)).toBe(OLD)
+  })
+  test('mid-chunk: a URL running to the end of the buffer is not returned yet', () => {
+    const cut = newOut.slice(0, newOut.indexOf(NEW, newOut.indexOf('\x07')) + NEW.length - 5)
+    expect(extractLoginUrl(cut)).toBe('')
+    const full = newOut.slice(0, newOut.indexOf('\x1b[39m'))
+    expect(extractLoginUrl(full)).toBe('') // complete URL but nothing after it yet: still wait
+    expect(extractLoginUrl(full + '\x1b[39m\x1b]8;;\x07\r\n')).toBe(NEW)
+  })
+  test('a half-received OSC-8 opener yields nothing rather than a spliced URL', () => {
+    expect(extractLoginUrl(`visit:\r\n\x1b]8;;${NEW.slice(0, 30)}`)).toBe('')
+  })
+  test('no URL → empty', () => {
+    expect(extractLoginUrl('sh: claude: not found\r\n')).toBe('')
+    expect(extractLoginUrl('see https://example.com/oauth/authorize?x=1 \r\n')).toBe('')
+  })
+  test('stripAnsi leaves only visible text', () => {
+    expect(stripAnsi(newOut)).toBe('Opening browser to sign in…\r\nIf the browser didn\'t open, visit:\r\n' +
+      `${NEW}\r\nPaste code here if prompted > `)
   })
 })
