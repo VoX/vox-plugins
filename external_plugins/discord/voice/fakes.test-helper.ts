@@ -71,14 +71,14 @@ export class FakeConn implements VConn {
   subscribeCalls: string[] = []
   subs = new Map<string, FakeStream>()
   private speakingUsers = new Set<string>()
-  private statusCbs: Array<(to: ConnStatus, from: ConnStatus) => void> = []
+  private statusCbs: Array<(to: ConnStatus, from: ConnStatus, detail?: string) => void> = []
   private startCbs: Array<(u: string) => void> = []
   private endCbs: Array<(u: string) => void> = []
   /** What the library thinks the channel is; a test sets it to simulate a moderator move. */
   ch: string | null = null
   status() { return this.st }
   channelId() { return this.ch }
-  onStatus(cb: (to: ConnStatus, from: ConnStatus) => void) { this.statusCbs.push(cb) }
+  onStatus(cb: (to: ConnStatus, from: ConnStatus, detail?: string) => void) { this.statusCbs.push(cb) }
   onError() {}
   onSpeakingStart(cb: (u: string) => void) { this.startCbs.push(cb) }
   onSpeakingEnd(cb: (u: string) => void) { this.endCbs.push(cb) }
@@ -94,7 +94,8 @@ export class FakeConn implements VConn {
   receiveReady() { return this.rr }
   attachPlayer() {}
   destroy() { this.destroyed = true; this.setStatus('destroyed') }
-  setStatus(s: ConnStatus) { const from = this.st; this.st = s; for (const cb of this.statusCbs) cb(s, from) }
+  setStatus(s: ConnStatus, detail?: string) { const from = this.st; this.st = s; for (const cb of this.statusCbs) cb(s, from, detail) }
+  drop(detail: string) { this.setStatus('disconnected', detail) }
   /** One received packet, exactly as the library orders it: speaking 'start' (sync), then the subscription lookup. */
   packet(userId: string, pkt: Buffer = Buffer.from([0xfc, 0xff, 0xfe, 1, 2, 3])): void {
     if (!this.speakingUsers.has(userId)) { this.speakingUsers.add(userId); for (const cb of this.startCbs) cb(userId) }

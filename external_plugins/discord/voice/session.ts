@@ -251,6 +251,8 @@ export class VoiceSession {
   private widenErrorAt = -Infinity
   private capNotified = false
   private renoticeAt = new Map<string, number>()
+  /** Why the connection last left 'ready' (for the event and the log). */
+  lastDrop: string | null = null
   private stopGen = 0
   private renoticing = false
   recentStt: number[] = []
@@ -382,7 +384,7 @@ export class VoiceSession {
   // ── join ──────────────────────────────────────────────────────────────────────────────────────────
 
   /** Connect, post the notice, then (only then) listen. Throws with a readable reason; leaves on failure. */
-  async start(adapterCreator: unknown, opts: { listen: boolean; reason: string }): Promise<string> {
+  async start(adapterCreator: unknown, opts: { listen: boolean; reason: string; reconnect?: boolean }): Promise<string> {
     const abortIfLeft = () => { if (this.left) throw new Error('left while joining') }
     let ok = false
     const delays = [0, ...JOIN_RETRY_DELAYS]
@@ -430,8 +432,12 @@ export class VoiceSession {
     this.listenMode = this.modeName()
     // The listening notice pings everyone already here, as a late joiner's does.
     this.noticeText = listen ? `${humans.map(u => `<@${u}>`).join(' ')}${humans.length ? ' ' : ''}${this.fullNotice()}` : this.speakOnlyNotice()
+    // Back after a dropped connection: the same notice is already in the chat, so it is not posted again unless someone
+    // here has not been told (or was told narrower terms). Anyone who arrives later, or is not marked as told, still gets
+    // theirs before a word is captured (onUserJoined, onSpeakingStart).
+    const post = !(opts.reconnect && humans.every(u => this.noticeShownTo(u)))
     try {
-      await this.ctx.discord.postText(this.channelId, this.noticeText, listen ? humans : [])
+      if (post) await this.ctx.discord.postText(this.channelId, this.noticeText, listen ? humans : [])
     } catch (e) {
       const msg = (e as Error).message
       this.error('notice', msg)
@@ -441,9 +447,9 @@ export class VoiceSession {
     // Left while the notice was posting (connection destroyed, revoked): no listening, no tick.
     abortIfLeft()
     // Only a LISTENING notice counts as having been told.
-    if (listen) for (const u of humans) this.markNoticed(u)
+    if (listen && post) for (const u of humans) this.markNoticed(u)
     this.qa('session', {
-      guild: this.guildId, reason: opts.reason, notice_posted: true, ...this.people(humans, this.noticeText),
+      guild: this.guildId, reason: opts.reason, notice_posted: post, ...this.people(humans, this.noticeText),
       listening: this.listenMode, qa_audio: this.consent.qaAudio, plugin_version: this.ctx.pluginVersion,
       ...(noNames ? { not_listening: 'no_usable_names' } : {}),
       models: { stt: this.ctx.config.sttModel, tts: this.ctx.config.ttsModel, voice: this.ctx.config.ttsVoice },
@@ -459,17 +465,19 @@ export class VoiceSession {
     this.pendingJoiners.clear()
     const names = humans.map(u => this.labelled(u))
     const why = noNames ? '\nNOT listening: none of the bot\'s names works as a spoken name (each needs ≥ 4 letters and must not be a common word) — set voice.names in access.json' : ''
-    return `joined <#${this.channelId}>; notice posted; listening: ${this.listenMode}; present: ${names.length ? names.join(', ') : '(nobody else)'}${why}`
+    return `joined <#${this.channelId}>; ${post ? 'notice posted' : 'notice already up'}; listening: ${this.listenMode}; present: ${names.length ? names.join(', ') : '(nobody else)'}${why}`
   }
 
   private attach(conn: VConn): void {
     conn.onSpeakingStart(u => this.onSpeakingStart(u))
     conn.onSpeakingEnd(u => this.onSpeakingEnd(u))
     conn.onError(e => this.error('connection', e.message))
-    conn.onStatus((to) => {
+    conn.onStatus((to, from, detail) => {
       // During start() the retry loop owns the connection's fate: a Disconnected mid-handshake must not
       // turn into a "left" event that cancels the remaining attempts.
       if (this.left || conn !== this.conn || this.connecting) return
+      // Leaving 'ready' is the start of every drop: without its reason in the log, a dead connection is a guess.
+      if (from === 'ready' || to === 'disconnected') { this.lastDrop = detail ?? to; this.qa('session', { guild: this.guildId, reason: `conn:${from}>${to}`, ...(detail ? { detail } : {}) }) }
       if (to === 'disconnected') {
         // Plan §2.8: give it 5 s to start reconnecting on its own, else destroy and report.
         void this.ctx.lib.waitStatus(conn, ['signalling', 'connecting', 'ready'], 5_000)

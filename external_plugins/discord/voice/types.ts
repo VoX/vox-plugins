@@ -24,7 +24,8 @@ export interface VReceiveStream {
 
 export interface VConn {
   status(): ConnStatus
-  onStatus(cb: (to: ConnStatus, from: ConnStatus) => void): void
+  /** `detail`: why, when the library knows (a close code, or the reason it gives for 'disconnected'). */
+  onStatus(cb: (to: ConnStatus, from: ConnStatus, detail?: string) => void): void
   onError(cb: (e: Error) => void): void
   /** The library emits 'start' synchronously before it routes the same packet: subscribe INSIDE this callback. */
   onSpeakingStart(cb: (userId: string) => void): void

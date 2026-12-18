@@ -65,13 +65,41 @@ async function loadDecoderFactory(): Promise<() => PacketDecoder | null> {
   } catch { return () => null }
 }
 
+/** The library's VoiceConnectionDisconnectReason, by number. */
+const DISCONNECT_REASONS = ['websocket_close', 'adapter_unavailable', 'endpoint_removed', 'manual']
+
+/** Why a connection left its last state, for the log: "close 4014 (websocket_close)", "endpoint_removed", "close 1006". */
+export function dropDetail(st: object, closeCode: number | null): string | undefined {
+  const { reason, closeCode: own } = st as { reason?: number; closeCode?: number }
+  const code = own ?? closeCode
+  const why = typeof reason === 'number' ? DISCONNECT_REASONS[reason] ?? `reason ${reason}` : undefined
+  if (code === null || code === undefined) return why
+  return `close ${code}${why ? ` (${why})` : ''}`
+}
+
 export async function loadVoiceLib(): Promise<VoiceLib> {
   const V = await import('@discordjs/voice')
   const createDecoder = await loadDecoderFactory()
   const wrapConn = (c: DV.VoiceConnection): WithRaw<VConn, DV.VoiceConnection> => ({
     [RAW]: c,
     status: () => c.state.status as ConnStatus,
-    onStatus: cb => { c.on('stateChange', (o, nw) => { if (o.status !== nw.status) cb(nw.status as ConnStatus, o.status as ConnStatus) }) },
+    onStatus: cb => {
+      // The library keeps the voice socket's close code only for 4014; the others show up here alone. prepend: its own
+      // 'close' handler is what changes the state, so a listener added after it would report the PREVIOUS code.
+      let seen: unknown = null, closeCode: number | null = null
+      const watch = (st: unknown) => {
+        const n = (st as { networking?: { prependListener?(ev: 'close', f: (code: number) => void): unknown } }).networking
+        if (n && n !== seen && n.prependListener) { seen = n; n.prependListener('close', code => { closeCode = code }) }
+      }
+      watch(c.state)
+      c.on('stateChange', (o, nw) => {
+        watch(nw)
+        if (o.status === nw.status) return
+        const detail = dropDetail(nw, closeCode)
+        closeCode = null
+        cb(nw.status as ConnStatus, o.status as ConnStatus, detail)
+      })
+    },
     onError: cb => { c.on('error', cb) },
     onSpeakingStart: cb => { c.receiver.speaking.on('start', cb) },
     onSpeakingEnd: cb => { c.receiver.speaking.on('end', cb) },

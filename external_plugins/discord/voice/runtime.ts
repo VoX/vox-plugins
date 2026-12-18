@@ -32,6 +32,13 @@ export const REJOIN_COOLDOWN_MS = 30 * 60_000
 /** A connection this old at a CLEAN exit proves the last rejoin was fine, so the next start may rejoin at once. */
 export const REJOIN_PROVEN_MS = 2 * 60_000
 
+/**
+ * Waits before each try to get back in after a dropped connection. Only for a connection that had held for
+ * REJOIN_PROVEN_MS: a moderator's Disconnect looks exactly like a drop (close 4014), so being put out again that soon
+ * after coming back means "stay out".
+ */
+export const RECONNECT_DELAYS = [5_000, 30_000, 120_000]
+
 export type RejoinEntry = { channel_id: string; joined_at: number; alive_at: number }
 export type VoiceState = { connections: Record<string, RejoinEntry>; rejoin_attempted_at?: number | null }
 
@@ -104,6 +111,8 @@ export class VoiceRuntime {
   private optoutFile: string
   private usageFile: string
   private repeats: unknown[] = []
+  /** Guilds whose dropped connection is being mended. Deleting an entry cancels it. */
+  private reconnecting = new Map<string, { channelId: string }>()
   private recentInbound: Array<{ at: number; chat_id: string }> = []
 
   constructor(deps: RuntimeDeps) {
@@ -166,6 +175,13 @@ export class VoiceRuntime {
     switch (name) {
       case 'voice_join': return this.join(String(args.channel_id ?? ''), 'join')
       case 'voice_leave': {
+        const g = str(args.guild_id)
+        const mending = [...this.reconnecting].filter(([id]) => !this.sessions.has(id) && (g ? id === g : this.sessions.size === 0))
+        if (mending.length) {
+          for (const [id] of mending) this.reconnecting.delete(id)
+          this.persist()
+          return `stopped trying to get back into ${mending.map(([, r]) => `<#${r.channelId}>`).join(', ')}`
+        }
         const s = this.pick(args.guild_id as string | undefined, undefined)
         await s.leave('voice_leave')
         return `left <#${s.channelId}>`
@@ -218,7 +234,7 @@ export class VoiceRuntime {
     return this.config.keyFile !== null && existsSync(this.config.keyFile)
   }
 
-  async join(channelId: string, reason: string): Promise<string> {
+  async join(channelId: string, reason: string, opts: { reconnect?: boolean } = {}): Promise<string> {
     if (!/^\d{17,20}$/.test(channelId)) throw new Error('channel_id must be a channel snowflake')
     const info = await this.deps.discord.voiceChannel(channelId)
     if (!info) throw new Error(`channel ${channelId} not found, or not one I can see`)
@@ -235,6 +251,8 @@ export class VoiceRuntime {
     if (policy.settings.context) this.deps.log('voice: voice.context is set but context lines are not built (decision 4: off); ignoring')
     const wantsListen = policy.settings.deliver !== 'off'
     const listen = wantsListen && this.keyConfigured() && !this.optoutsBroken
+    // An explicit join replaces a mend in progress for this server.
+    if (!opts.reconnect) this.reconnecting.delete(info.guildId)
     const s = new VoiceSession(this.ctx(), { guildId: info.guildId, channelId, name: info.name }, policy)
     this.sessions.set(info.guildId, s)
     // The text that asked for this join (it arrived before any session existed) goes into the log now, so
@@ -244,7 +262,7 @@ export class VoiceRuntime {
     this.recentInbound = []
     let out: string
     try {
-      out = await s.start(info.adapterCreator, { listen, reason })
+      out = await s.start(info.adapterCreator, { listen, reason, reconnect: opts.reconnect })
     } catch (e) {
       // Whatever went wrong, no half-joined session stays behind ("already in", "not connected").
       if (!s.left) await s.leave('join_failed', { silent: true }).catch(() => {})
@@ -406,6 +424,7 @@ export class VoiceRuntime {
   status(): string {
     const lines: string[] = []
     if (this.sessions.size === 0) lines.push('not in any voice channel')
+    for (const [id, r] of this.reconnecting) if (!this.sessions.has(id)) lines.push(`the connection to <#${r.channelId}> dropped; trying to get back in`)
     for (const s of this.sessions.values()) {
       const q = s.queueInfo()
       const present = s.humansPresent().map(u => s.labelled(u))
@@ -443,11 +462,18 @@ export class VoiceRuntime {
     this.sttQueue = keep
     if (this.sessions.size === 0) this.turns?.stop(this.timers)
     this.persist()
+    if (reason === 'connection_lost' && this.now() - s.joinedAt >= REJOIN_PROVEN_MS) {
+      void this.reconnect(s).catch(e => this.deps.log(`voice reconnect: ${e}`))
+      return
+    }
+    // A failed try while mending is the loop's business, not news.
+    if (reason === 'join_failed' && this.reconnecting.has(s.guildId)) return
+    const drop = s.lastDrop ? ` (${s.lastDrop})` : ''
     const quiet = reason === 'voice_leave' || reason.endsWith(':silent') || reason === 'join_failed' || reason === 'shutdown'
     if (!quiet) {
       const why: Record<string, string> = {
         alone: 'nobody else was in the channel for 2 minutes', idle: 'nothing was said or played for 30 minutes',
-        access_revoked: 'voice access for the channel was removed', connection_lost: 'the voice connection dropped and did not recover',
+        access_revoked: 'voice access for the channel was removed', connection_lost: `the voice connection dropped${drop} within ${REJOIN_PROVEN_MS / 60_000} minutes of joining, which is also what being disconnected by someone looks like; staying out`,
         connection_destroyed: 'the voice connection was destroyed',
         moved: 'someone moved me to another voice channel; I left rather than listen there without posting a notice',
       }
@@ -455,6 +481,26 @@ export class VoiceRuntime {
     } else if (reason === 'join_failed') {
       this.voiceEvent(s.channelId, 'join_failed', `could not join <#${s.channelId}> after 3 attempts`)
     }
+  }
+
+  /** Get back into the channel after a drop, quietly; only giving up is reported. */
+  private async reconnect(s: VoiceSession): Promise<void> {
+    const me = { channelId: s.channelId }
+    this.reconnecting.set(s.guildId, me)
+    const mine = () => this.reconnecting.get(s.guildId) === me
+    let last = ''
+    for (const ms of RECONNECT_DELAYS) {
+      await this.timers.sleep(ms)
+      if (!mine()) return
+      try {
+        await this.join(s.channelId, 'reconnect', { reconnect: true })
+        if (mine()) this.reconnecting.delete(s.guildId)
+        return
+      } catch (e) { last = (e as Error).message }
+      if (!mine()) return
+    }
+    this.reconnecting.delete(s.guildId)
+    this.voiceEvent(s.channelId, 'left', `left <#${s.channelId}>: the voice connection dropped${s.lastDrop ? ` (${s.lastDrop})` : ''} and ${RECONNECT_DELAYS.length} tries to get back in failed: ${last}`)
   }
 
   readState(): VoiceState {
@@ -578,6 +624,7 @@ export class VoiceRuntime {
   /** Process exit: leave every channel but KEEP voice.json, so a restart within 10 min rejoins. */
   async shutdown(): Promise<void> {
     for (const r of this.repeats) this.timers.clearRepeat(r)
+    this.reconnecting.clear()
     const keep = this.readState()
     const live = [...this.sessions.values()].filter(s => !s.left)
     if (live.length > 0 && live.every(s => this.now() - s.joinedAt >= REJOIN_PROVEN_MS)) keep.rejoin_attempted_at = null

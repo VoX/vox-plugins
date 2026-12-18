@@ -395,6 +395,15 @@ without it.
 
 ## Changelog
 
+### 0.9.5 (2026-12-18): dropped connections
+
+- A voice connection that drops after holding for 2 minutes is mended by itself: tries after 5 s, 30 s and 2 min, with no
+  event and no second notice when everyone in the channel has already been told (or it is empty). Anyone not yet told
+  still gets their notice before anything they say is captured. Only giving up is reported (`left`).
+- A drop within 2 minutes of joining is not mended: a moderator's Disconnect looks the same to the bot. To keep the bot
+  out, disconnect it again when it comes back, or turn voice off for the channel with `/access`.
+- The QA log records why a connection left `ready` (`conn:ready>disconnected`, with the close code or reason).
+
 ### 0.9.4 (2026-12-18): songs ending, restarts
 
 - The assistant is told when the last queued song finishes (`song_ended`) or one fails (`song_failed`).
