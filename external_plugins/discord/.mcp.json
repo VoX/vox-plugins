@@ -4,7 +4,7 @@
       "command": "sh",
       "args": [
         "-c",
-        "cd \"${CLAUDE_PLUGIN_ROOT}\" && bun install --no-summary && exec bun server.ts"
+        "cd \"${CLAUDE_PLUGIN_ROOT}\" && { bun install --no-summary || echo \"bun install failed, starting with existing node_modules\" >&2; } && exec bun server.ts"
       ]
     }
   }

@@ -112,7 +112,9 @@ describe('server.ts: with DISCORD_VOICE off, voice is never loaded', () => {
   test('intent, tools, instructions and slash commands are all conditional', () => {
     expect(src).toContain('...(VOICE_ENABLED ? [GatewayIntentBits.GuildVoiceStates] : [])')
     expect(src).toContain('...(voice ? voice.toolDefs : [])')
-    expect(src).toContain("...(voiceMod ? ['', voiceMod.VOICE_INSTRUCTIONS] : [])")
+    // Gated on the RUNTIME having started, not merely on the module loading.
+    expect(src).toContain("...(voice && voiceMod ? ['', voiceMod.VOICE_INSTRUCTIONS] : [])")
+    expect(src.indexOf('voice = await voiceMod.createVoiceRuntime(')).toBeLessThan(src.indexOf('const mcp = new Server('))
     expect(src).toMatch(/const SLASH_COMMANDS = voice && voiceMod\n\s+\? \[[\s\S]*?\]\n\s+: BASE_SLASH_COMMANDS/)
   })
 })
