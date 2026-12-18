@@ -39,6 +39,8 @@ export type VoiceConfig = {
   deliver: DeliverMode
   /** Silence that ends an utterance. Longer = fewer sentences cut at a pause, and a slower answer. */
   silenceMs: number
+  /** Being talked over stops what the bot says after this much speech from the person it is answering. */
+  bargeMs: number
   /** Utterances from one speaker less than this apart are delivered as one message. Never under silenceMs. */
   mergeMs: number
   /** Minutes alone, and minutes without anyone speaking, before the bot leaves on its own. 0 = stay. */
@@ -102,6 +104,9 @@ export function loadVoiceConfig(env: Record<string, string | undefined>, ctx: Co
     // First real call (2026-12-18): "tinyclaw" … 1.2 s … 1.7 s … "how many milligrams are in a gram" went out as
     // three messages at 0.8 s / 1.2 s.
     silenceMs,
+    // 0.4 s until 0.9.7: a "yeah" or a laugh cut every answer off (VoX, 2026-12-18: "only shut up if they continue to
+    // speak over you for a long time").
+    bargeMs: num(env.DISCORD_VOICE_BARGE_MS, 4000, 400, 60_000),
     mergeMs: Math.max(silenceMs, num(env.DISCORD_VOICE_MERGE_MS, 2500, 300, 10_000)),
     aloneMinutes: num(env.DISCORD_VOICE_ALONE_MINUTES, 2, 0, 24 * 60),
     idleMinutes: num(env.DISCORD_VOICE_IDLE_MINUTES, 30, 0, 24 * 60),

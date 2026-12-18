@@ -4,6 +4,7 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { spawnSync } from 'child_process'
 import { makeHarness, flush, deferred, A, B, C, VC, GUILD, OTHERBOT, FAKE_KEY, type Harness } from './fakes.test-helper'
+import { loadVoiceConfig } from './config'
 import { rejoinDecision } from './runtime'
 import { computeFlags } from './report'
 import { makeDiscordSide } from './adapter'
@@ -482,8 +483,8 @@ describe('speaking, linking, barge-in', () => {
     expect(x.discord.posts.at(-1)!.text).toBe('hello there')
   })
 
-  test('barge-in: only the person being answered, after 0.4 s, stops TTS and drops its remaining chunks', async () => {
-    const x = await joined()
+  test('barge-in: only the person being answered, after 0.4 s at DISCORD_VOICE_BARGE_MS=400, stops TTS and drops its remaining chunks', async () => {
+    const x = await joined({ DISCORD_VOICE_BARGE_MS: '400' })
     const long = 'First sentence is here. ' + 'Then a lot more words follow in this second part of the answer, which is long. '.repeat(4)
     await x.rt.callTool('voice_speak', { text: long, to_user_id: A })
     await flush()
@@ -498,6 +499,41 @@ describe('speaking, linking, barge-in', () => {
     const pb = x.kinds('playback')[0]!
     expect(pb.interrupted_by).toBe(A)
     expect(x.rt.status()).toContain('queued: 0')
+  })
+
+  test('talked over: it keeps talking until they have spoken over it for 4 s; a pause over a second starts that again', async () => {
+    const x = await joined()
+    await x.rt.callTool('voice_speak', { text: 'a first answer.', to_user_id: A })
+    await flush()
+    x.lib.conn.talk(A, 250)                      // 5 s of them before it is audible: does not count
+    x.lib.player.startPlaying()
+    x.lib.conn.talk(A, 150)                      // 3 s
+    await x.clock.advance(1200)                  // they stop, over a second
+    x.lib.conn.talk(A, 150)                      // another 3 s: counts from zero
+    expect(x.lib.player.stops).toBe(0)
+    await x.clock.advance(800)                   // a breath: goes on counting
+    x.lib.conn.talk(A, 49)                       // 3.98 s
+    expect(x.lib.player.stops).toBe(0)
+    x.lib.conn.packet(A)                         // 4 s
+    expect(x.lib.player.stops).toBe(1)
+    await flush()
+    expect(x.kinds('playback')[0]!.interrupted_by).toBe(A)
+  })
+  test('talked over: each answer is counted by itself', async () => {
+    const x = await joined()
+    for (let i = 0; i < 3; i++) {
+      await x.rt.callTool('voice_speak', { text: `answer number ${i}.`, to_user_id: A })
+      await flush()
+      x.lib.player.startPlaying()
+      x.lib.conn.talk(A, 150)
+      expect(x.lib.player.stops).toBe(0)
+      x.lib.player.finishPlaying()
+      await flush()
+    }
+  })
+  test('DISCORD_VOICE_BARGE_MS: 4000 by default, 400 to 60000', () => {
+    const ms = (v?: string) => loadVoiceConfig(v === undefined ? {} : { DISCORD_VOICE_BARGE_MS: v }, { claudeHome: '/x/.claude' }).bargeMs
+    expect([ms(), ms('2500'), ms('10'), ms('999999'), ms('abc')]).toEqual([4000, 2500, ms('400'), ms('60000'), 4000])
   })
 
   test('barge-in on music pauses, and resumes after 1.5 s of their silence', async () => {

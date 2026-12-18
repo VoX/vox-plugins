@@ -124,7 +124,8 @@ is turned on per channel or per server with a `voice` object on the same `groups
       "deliver": "addressed",         // "addressed" = only what names the bot (or answers it) reaches the assistant;
                                       // "all" = everything said does, and the notice says so; "off" = speak only.
                                       // Absent: DISCORD_VOICE_DELIVER, else "addressed"
-      "bargeIn": "answered",          // the person being answered can interrupt; "off" = nobody
+      "bargeIn": "answered",          // the person being answered can interrupt by talking over it for
+                                      // DISCORD_VOICE_BARGE_MS (4 s); "off" = nobody
       "mirror": true,                 // post what the bot says into the channel's text chat
       "announce": false,              // also SPEAK the notice (it is always posted as text)
       "qa": true,                     // write the QA log for this channel; false = session health and errors only

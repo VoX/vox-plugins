@@ -195,6 +195,7 @@ but the owner behind a salted hash.
 | `DISCORD_VOICE_TTS_MODEL` / `_TTS_VOICE` / `_TTS_STYLE` | `gemini-3.8-flash-lite-tts` / `Leda` / `dry deadpan, a little weary, quick` |
 | `DISCORD_VOICE_DELIVER` | `addressed`; `all` hands the assistant everything said (no name needed) in every voice channel whose own entry does not set `deliver`. The notice says so, and everything said costs a turn |
 | `DISCORD_VOICE_SILENCE_MS` | 1500: the silence that ends an utterance |
+| `DISCORD_VOICE_BARGE_MS` | 4000: the bot stops talking once the person it is answering has talked over it for this long (400-60000; pauses under a second don't reset it) |
 | `DISCORD_VOICE_MERGE_MS` | 2500: utterances from one speaker closer than this arrive as one message |
 | `DISCORD_VOICE_ALONE_MINUTES` / `DISCORD_VOICE_IDLE_MINUTES` | 2 / 30: leave after this long alone, or without anyone speaking. 0 = never |
 | `DISCORD_VOICE_JOIN_EVENTS` | `1`; `0` = do not tell the assistant who joins and leaves |

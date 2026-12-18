@@ -46,7 +46,7 @@ describe('who can hear and be heard', () => {
   })
 
   test('talked over: their next message says how much they heard, once; the one after does not', async () => {
-    const x = await joined({ DISCORD_VOICE_DELIVER: 'all' })
+    const x = await joined({ DISCORD_VOICE_DELIVER: 'all', DISCORD_VOICE_BARGE_MS: '400' })
     await say(x, A, 50, 'tinyclaw tell me a story'); await x.clock.advance(2000)
     await x.rt.callTool('voice_speak', { text: 'once upon a time there was a very long story', to_user_id: A }); await flush()
     x.lib.player.startPlaying(); x.lib.player.played = 1500

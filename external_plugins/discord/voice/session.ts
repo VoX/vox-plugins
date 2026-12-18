@@ -38,7 +38,9 @@ import { MIN_VOICED_MS, PREROLL_PACKETS, TAIL_PACKETS, VoiceGate, pcmDb, type Pa
 
 export const MIN_UTTERANCE_MS = 400
 export const MAX_UTTERANCE_PACKETS = 3000          // 60 s of 20 ms frames
-export const BARGE_IN_PACKETS = 20                 // 0.4 s of continuous speech
+export const PAUSE_SONG_PACKETS = 20               // a song pauses after 0.4 s of continuous speech
+/** Talking over the bot (config.bargeMs) starts again from zero after this long without speech. */
+export const TALKED_OVER_GAP_MS = 1000
 export const BARGE_RESUME_MS = 1500
 /** A leave is reported after this long, so a reconnecting client is not "left" and "joined". */
 export const LEAVE_HOLD_MS = 5_000
@@ -238,6 +240,8 @@ export class VoiceSession {
   private current: PlayItem | null = null
   private playbacks = new Map<string, Playback>()
   private bargePaused: string | null = null
+  /** How much the person being answered has said over the answer now playing. */
+  private talkedOver = { responseId: '', ms: 0, lastAt: 0 }
   private bargePauseWhenPlaying = false
   private bargeTimer: unknown = null
   private tick: unknown = null
@@ -555,7 +559,8 @@ export class VoiceSession {
       if (t - u.lastPacketAt > 200) u.run = 0
       u.run++
       u.lastPacketAt = t
-      if (u.run === BARGE_IN_PACKETS) this.maybeBargeIn(userId)
+      if (u.run === PAUSE_SONG_PACKETS) this.maybePauseSong(userId)
+      this.maybeBargeIn(userId, t)
       // 60 s without a pause: hand over what there is and keep listening on the same stream. (Destroying it would
       // lose them until their client next stops sending, which an open mic never does.)
       if (u.writer.packetCount >= MAX_UTTERANCE_PACKETS) this.cutUtterance(u)
@@ -1228,28 +1233,38 @@ export class VoiceSession {
         : `${label} finished (${time}); nothing else queued; here now: ${humans.map(u => this.labelled(u)).join(', ')}`)
   }
 
-  /** Only the person being answered can barge in, after 0.4 s of continuous speech (plan §2.5). */
-  private maybeBargeIn(userId: string): void {
-    if (this.policy.settings.bargeIn !== 'answered') return
+  /**
+   * Only the person being answered can stop what the bot says, and only by talking over it for config.bargeMs (4 s) in
+   * all: pauses under a second do not count and do not reset it, a longer one does. Speech from before the answer became
+   * audible does not count either.
+   */
+  private maybeBargeIn(userId: string, t: number): void {
     const cur = this.current
-    if (!cur || cur.answering !== userId) return
-    const st = this.player.status()
+    if (!cur || cur.kind !== 'tts' || cur.answering !== userId) return
+    if (this.policy.settings.bargeIn !== 'answered' || this.player.status() !== 'playing') return
+    const o = this.talkedOver
+    if (o.responseId !== cur.responseId || t - o.lastAt > TALKED_OVER_GAP_MS) { o.responseId = cur.responseId; o.ms = 0 }
+    o.ms += 20; o.lastAt = t
+    if (o.ms < this.ctx.config.bargeMs) return
     const pb = this.playbacks.get(cur.responseId)
-    if (cur.kind === 'tts') {
-      if (st !== 'playing' && st !== 'buffering') return
-      if (pb) pb.interruptedBy = userId
-      const rest = this.queue.filter(q => q.responseId === cur.responseId)
-      this.queue = this.queue.filter(q => q.responseId !== cur.responseId)
-      try { cur.cancel?.() } catch {}
-      for (const it of rest) this.finishItem(it, userId)
-      this.player.stop()
-    } else {
-      this.bargePaused = userId
-      if (pb && !pb.interruptedBy) pb.interruptedBy = `${userId} (paused)`
-      // pause() only works on a PLAYING player: if the song is still buffering, pause as soon as it starts.
-      if (st === 'playing') this.player.pause()
-      else this.bargePauseWhenPlaying = true
-    }
+    if (pb) pb.interruptedBy = userId
+    const rest = this.queue.filter(q => q.responseId === cur.responseId)
+    this.queue = this.queue.filter(q => q.responseId !== cur.responseId)
+    try { cur.cancel?.() } catch {}
+    for (const it of rest) this.finishItem(it, userId)
+    this.player.stop()
+  }
+
+  /** The person a song was played for pauses it by speaking (0.4 s of continuous speech, plan §2.5). */
+  private maybePauseSong(userId: string): void {
+    const cur = this.current
+    if (!cur || cur.kind === 'tts' || cur.answering !== userId || this.policy.settings.bargeIn !== 'answered') return
+    const pb = this.playbacks.get(cur.responseId)
+    this.bargePaused = userId
+    if (pb && !pb.interruptedBy) pb.interruptedBy = `${userId} (paused)`
+    // pause() only works on a PLAYING player: if the song is still buffering, pause as soon as it starts.
+    if (this.player.status() === 'playing') this.player.pause()
+    else this.bargePauseWhenPlaying = true
   }
 
   // ── health, consent changes, auto-leave ───────────────────────────────────────────────────────────
