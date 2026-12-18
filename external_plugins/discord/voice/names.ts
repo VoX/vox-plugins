@@ -69,6 +69,17 @@ export function validVoiceName(name: string): string | null {
   return n
 }
 
+/**
+ * A person's name as it may go into the transcriber's hint, or null. People choose their own names, so this is
+ * untrusted text on its way into a prompt: letters, digits, spaces and _ . - only, 3 to 32 characters, 3 words at most.
+ * The spelling is kept (the transcript should read the way chat does).
+ */
+export function personName(name: string): string | null {
+  const n = name.normalize('NFKC').replace(/[^\p{L}\p{N}_. -]+/gu, ' ').trim().replace(/\s+/g, ' ')
+  if (n.length < 3 || n.length > 32 || !/\p{L}/u.test(n) || n.split(' ').length > 3) return null
+  return COMMON_WORDS.has(normalizeSpeech(n)) ? null : n
+}
+
 /** Optimal-string-alignment Damerau-Levenshtein distance (adjacent transpositions cost 1). */
 export function damerauLevenshtein(a: string, b: string): number {
   const n = a.length, m = b.length

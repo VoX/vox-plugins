@@ -1126,6 +1126,7 @@ if (voiceMod) {
         dunk: chatId => checkDunk(loadDunkedState(), chatId),
         loadAccess: () => loadAccess(),
         health: () => ({ quota_alarm: readUsageLimitState() !== null, logged_out: authDead }),
+        knownUserIds: () => [...usernameCache.keys()],
         assertSendable,
       },
       env: process.env,

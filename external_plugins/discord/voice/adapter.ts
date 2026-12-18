@@ -157,12 +157,15 @@ export type ServerHooks = {
   loadAccess(): AccessLike
   health(): Health
   assertSendable(path: string): void
+  /** Users whose messages the bot has been given (server.ts's username cache), newest last. */
+  knownUserIds(): string[]
 }
 
 const NEEDED = ['ViewChannel', 'Connect', 'Speak', 'SendMessages'] as const
 
 export function makeDiscordSide(client: Client, hooks: ServerHooks): DiscordSide {
   const bots = new Map<string, boolean>()
+  const primed = new Map<string, number>()
   return {
     botUserId: () => client.user?.id ?? '',
     botNames: guildId => ({
@@ -214,6 +217,20 @@ export function makeDiscordSide(client: Client, hooks: ServerHooks): DiscordSide
       return undefined
     },
     username: id => client.users.cache.get(id)?.username ?? id,
+    knownPeople(guildId) {
+      const g = client.guilds.cache.get(guildId)
+      if (!g) return []
+      return [...g.members.cache.values()].filter(m => !m.user.bot)
+        .map(m => ({ id: m.id, names: [...new Set([m.user.username, m.displayName])] }))
+    },
+    async primePeople(guildId) {
+      const g = client.guilds.cache.get(guildId)
+      if (!g || Date.now() - (primed.get(guildId) ?? 0) < 3_600_000) return
+      primed.set(guildId, Date.now())
+      // By id, 100 at most: that needs no privileged intent, and ids not in this server just do not come back.
+      const ids = hooks.knownUserIds().slice(-100)
+      if (ids.length) await g.members.fetch({ user: ids })
+    },
     postText: (ch, text, mentionIds) => hooks.sendText(ch, text, mentionIds ?? []),
     notify: hooks.notify,
     dmOwner: hooks.dmOwner,

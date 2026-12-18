@@ -135,7 +135,8 @@ reviewed decisions and the Phase 0 results are in [PLAN-voice-channels.md](./PLA
 | `voice_stop` | Stop and clear the queue. |
 
 **Listening.** Speech is captured per speaker, cut at 1.5 s of silence, transcribed (Gemini, with the bot's names as
-a hint) and delivered to the assistant only when it names the bot (`voice.names` plus the bot's username and display
+a hint, and up to 40 names of people who may be mentioned: who is in the channel, then people the bot knows from chat who
+are in that server; never someone who opted out) and delivered to the assistant only when it names the bot (`voice.names` plus the bot's username and display
 name — not its server nickname; names under 4 letters or common words are ignored; with no usable name at all the
 bot joins speak-only and says why) or comes from someone it just answered aloud, from the moment that answer is heard
 until 30 s after it ends (an answer still queued, or a `voice_play` song, opens no window). Back-to-back speech from
@@ -189,6 +190,7 @@ but the owner behind a salted hash.
 | `DISCORD_VOICE_QA_DIR` / `_QA_DAYS` / `_QA_AUDIO_DAYS` | `~/.local/state/claude-voice/<bot>/` / 30 / 7 |
 | `DISCORD_VOICE_STATE_DIR` | `~/.local/state/claude-voice-state/<bot>/` (opt-outs, rejoin marker) |
 | `DISCORD_VOICE_STT_MODEL` | `gemini-3.5-flash-lite` |
+| `DISCORD_VOICE_TTS_VOLUME` | 1: the gain on what the bot says, 0-2 (0.5 = half). A played file has its own `volume` |
 | `DISCORD_VOICE_TTS_MODEL` / `_TTS_VOICE` / `_TTS_STYLE` | `gemini-3.8-flash-lite-tts` / `Leda` / `dry deadpan, a little weary, quick` |
 | `DISCORD_VOICE_DELIVER` | `addressed`; `all` hands the assistant everything said (no name needed) in every voice channel whose own entry does not set `deliver`. The notice says so, and everything said costs a turn |
 | `DISCORD_VOICE_SILENCE_MS` | 1500: the silence that ends an utterance |

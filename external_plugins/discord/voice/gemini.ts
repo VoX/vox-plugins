@@ -19,7 +19,7 @@
 
 import { readFileSync, statSync } from 'fs'
 import { PassThrough, type Readable } from 'stream'
-import { validVoiceName } from './names'
+import { personName, validVoiceName } from './names'
 
 export type FetchLike = (url: string, init: { method: string; headers: Record<string, string>; body: string; signal?: AbortSignal }) => Promise<{
   ok: boolean
@@ -110,8 +110,12 @@ async function callGemini(opts: {
  * AND the bot's own username / display name / server nickname). Measured on real clips: without a hint
  * the model heard "Test one" for "testclaw"; with a hint naming only "tinyclaw" it heard "this one" —
  * WORSE than no hint. So the list is never truncated and never just a default.
+ *
+ * `people` (the channel's humans, then others known in the server, at most STT_MAX_PEOPLE) are only names that may come
+ * up: without them "celuhark, the user" was heard as "tell you hark the user" (2026-12-18).
  */
-export function sttPrompt(botNames: readonly string[]): string {
+export const STT_MAX_PEOPLE = 40
+export function sttPrompt(botNames: readonly string[], people: readonly string[] = []): string {
   const seen = new Set<string>()
   const names: string[] = []
   // Validated and normalised (lowercase, letters/digits/spaces only, ≤ 3 words): a name can never carry a quote
@@ -124,7 +128,17 @@ export function sttPrompt(botNames: readonly string[]): string {
   const hint = names.length
     ? ` Speakers may address a voice bot by name: ${names.map(n => `"${n}"`).join(' or ')} (spell it that way).`
     : ''
-  return `Transcribe this recording verbatim, every word that is spoken, from the first to the last.${hint} ` +
+  const folk: string[] = []
+  for (const n of people) {
+    const p = personName(n)
+    if (p === null || folk.length >= STT_MAX_PEOPLE || seen.has(p.toLowerCase())) continue
+    seen.add(p.toLowerCase())
+    folk.push(p)
+  }
+  const who = folk.length
+    ? ` People they may mention: ${folk.map(n => `"${n}"`).join(', ')} (use one of these spellings only where that name is said).`
+    : ''
+  return `Transcribe this recording verbatim, every word that is spoken, from the first to the last.${hint}${who} ` +
     'If nobody speaks in it (silence, breathing, background noise), set speech to false and text to "".'
 }
 
@@ -163,6 +177,7 @@ export async function transcribe(opts: {
   model: string
   audio: Buffer
   botNames: readonly string[]
+  people?: readonly string[]
   timeoutMs?: number
 }): Promise<{ text: string; ms: number }> {
   const t0 = Date.now()
@@ -173,7 +188,7 @@ export async function transcribe(opts: {
     timeoutMs: opts.timeoutMs ?? 10_000,
     body: {
       contents: [{ parts: [
-        { text: sttPrompt(opts.botNames) },
+        { text: sttPrompt(opts.botNames, opts.people) },
         { inline_data: { mime_type: 'audio/ogg', data: opts.audio.toString('base64') } },
       ] }],
       generationConfig: {

@@ -96,6 +96,11 @@ export interface DiscordSide {
   isBot(userId: string): Promise<boolean>
   isBotCached(userId: string): boolean | undefined
   username(userId: string): string
+  /** Humans of that server this process knows of, with their names there (username, display name or nickname). Never the
+   *  full member list: only who has a voice state, has spoken where the bot can read, or is in its username cache. */
+  knownPeople(guildId: string): { id: string; names: string[] }[]
+  /** Look the bot's known users up in that server, at most once an hour, so knownPeople() has them after a restart. */
+  primePeople(guildId: string): Promise<void>
   /** Post into the voice channel's text chat (or any allowed channel); only `mentionIds` may ping. Logged with voice:true. */
   postText(channelId: string, text: string, mentionIds?: string[]): Promise<string>
   /** Deliver a channel notification to Claude. Resolves false if it could not be handed over. */

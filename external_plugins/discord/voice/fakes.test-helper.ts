@@ -179,6 +179,10 @@ export class FakeDiscord implements DiscordSide {
   async isBot(u: string) { return this.bots.get(u) ?? false }
   isBotCached(u: string) { return this.bots.get(u) }
   username(u: string) { return ({ [A]: 'alice', [B]: 'bob', [C]: 'carol' } as Record<string, string>)[u] ?? u }
+  people: { id: string; names: string[] }[] = []
+  primed: string[] = []
+  knownPeople() { return this.people }
+  async primePeople(g: string) { this.primed.push(g) }
   async postText(ch: string, text: string, mentions: string[] = []) {
     if (this.postGate) await this.postGate.promise
     if (this.failPost) throw new Error('Missing Permissions')

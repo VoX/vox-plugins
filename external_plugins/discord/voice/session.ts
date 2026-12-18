@@ -448,6 +448,7 @@ export class VoiceSession {
     abortIfLeft()
     // Only a LISTENING notice counts as having been told.
     if (listen && post) for (const u of humans) this.markNoticed(u)
+    if (listen) void this.ctx.discord.primePeople(this.guildId).catch(e => this.error('names', String((e as Error)?.message ?? e)))
     this.qa('session', {
       guild: this.guildId, reason: opts.reason, notice_posted: post, ...this.people(humans, this.noticeText),
       listening: this.listenMode, qa_audio: this.consent.qaAudio, plugin_version: this.ctx.pluginVersion,
@@ -785,7 +786,7 @@ export class VoiceSession {
   private async transcribeOne(id: string, userId: string, start: number, end: number, audio: Buffer): Promise<void> {
     let text: string, ms: number
     try {
-      const r = await transcribe({ fetch: this.ctx.fetch, keyFile: this.ctx.config.keyFile, model: this.ctx.config.sttModel, audio, botNames: this.names() })
+      const r = await transcribe({ fetch: this.ctx.fetch, keyFile: this.ctx.config.keyFile, model: this.ctx.config.sttModel, audio, botNames: this.names(), people: this.peopleNames(userId) })
       text = r.text; ms = r.ms
       this.sttFails = 0
     } catch (e) {
@@ -975,7 +976,7 @@ export class VoiceSession {
       }
       this.queue.push({
         responseId: resp.responseId, kind: 'tts', label: `tts ${i + 1}/${chunks.length}`, answering, started: false,
-        input: async () => { const st = await ready; return { data: st.pcm, args: ttsArgs(st.rate) } },
+        input: async () => { const st = await ready; return { data: st.pcm, args: ttsArgs(st.rate, this.ctx.config.ttsVolume) } },
         cancel,
         pending: () => !settledAt[i] && !cancelled,
       })
@@ -1278,6 +1279,15 @@ export class VoiceSession {
   labelled(userId: string): string {
     const a = this.ctx.discord.audioState(this.guildId, userId)
     return this.ctx.discord.username(userId) + (a ? ` (${a})` : '')
+  }
+
+  /** Names that may come up, for the transcriber: who is here first, then others known in the server. Not who opted out. */
+  peopleNames(speaker: string): string[] {
+    const known = new Map(this.ctx.discord.knownPeople(this.guildId).map(p => [p.id, p.names]))
+    const here = [...new Set([speaker, ...this.humansPresent()])]
+    const rest = [...known.keys()].filter(id => !here.includes(id)).reverse()   // (the newest first: the list is cut at 40)
+    return [...here, ...rest].filter(id => !this.ctx.optedOut(id))
+      .flatMap(id => known.get(id) ?? [this.ctx.discord.username(id)]).filter(n => !/^\d+$/.test(n))
   }
 
   humansPresent(): string[] {

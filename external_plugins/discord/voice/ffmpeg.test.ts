@@ -5,6 +5,7 @@ import { join } from 'path'
 import { spawnSync } from 'child_process'
 import { playArgs, ttsArgs, clampVolume, transcode, MAX_PLAY_SECONDS } from './ffmpeg'
 import { parseOggPages } from './ogg'
+import { loadVoiceConfig } from './config'
 
 const FFMPEG = process.env.DISCORD_VOICE_FFMPEG ?? 'ffmpeg'
 let dir = ''
@@ -61,6 +62,23 @@ describe('ffmpeg for real (local, no network)', () => {
     const pages = parseOggPages(out)
     expect(pages[0]!.packets[0]!.subarray(0, 8).toString('ascii')).toBe('OpusHead')
     expect(pages.every(p => p.crcOk)).toBe(true)
+  })
+
+  test('the TTS volume halves the level; DISCORD_VOICE_TTS_VOLUME sets it, 0-2, 1 by default', async () => {
+    const rate = 24000, pcm = Buffer.alloc(rate * 2)
+    for (let i = 0; i < rate; i++) pcm.writeInt16LE(Math.round(Math.sin(i / 10) * 8000), i * 2)
+    const peak = async (v: number) => {
+      const t = transcode(FFMPEG, ttsArgs(rate, v), pcm)
+      const ogg = await collect(t.stdout); await t.done
+      const d = spawnSync(FFMPEG, ['-v', 'error', '-i', 'pipe:0', '-f', 's16le', '-ac', '1', 'pipe:1'], { input: ogg, maxBuffer: 1 << 26 }).stdout
+      let m = 0; for (let i = d.length >> 2; i + 1 < (d.length * 3) >> 2; i += 2) m = Math.max(m, Math.abs(d.readInt16LE(i & ~1)))
+      return m
+    }
+    const full = await peak(1), half = await peak(0.5)
+    expect(half / full).toBeGreaterThan(0.42)
+    expect(half / full).toBeLessThan(0.58)
+    const vol = (v?: string) => loadVoiceConfig(v === undefined ? {} : { DISCORD_VOICE_TTS_VOLUME: v }, { claudeHome: dir }).ttsVolume
+    expect([vol(), vol('0.5'), vol('9'), vol('-1'), vol('loud')]).toEqual([1, 0.5, 2, 0, 1])
   })
 
   test('a piped file plays', async () => {

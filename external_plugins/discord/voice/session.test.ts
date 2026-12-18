@@ -1,5 +1,6 @@
 import { test, expect, describe, afterAll } from 'bun:test'
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { tmpdir } from 'os'
 import { join } from 'path'
 import { spawnSync } from 'child_process'
 import { makeHarness, flush, deferred, A, B, C, VC, GUILD, OTHERBOT, FAKE_KEY, type Harness } from './fakes.test-helper'
@@ -222,6 +223,22 @@ describe('listening', () => {
     expect(x.kinds('outcome')[0]!.outcome).toBe('delivered')
   })
 
+  test('the STT hint names who is here first, then others known in the server; never someone who opted out, nor a bare id', async () => {
+    const x = h()
+    x.discord.people = [{ id: A, names: ['alice', 'Ali C'] }, { id: '900', names: ['celuhark'] }, { id: C, names: ['carol'] }, { id: '901', names: ['barronn85'] }]
+    x.rt.optout(C)
+    x.discord.present = [A, B, '777']
+    x.discord.bots.set('777', false)
+    await x.rt.callTool('voice_join', { channel_id: VC })
+    expect(x.discord.primed).toEqual([GUILD])
+    await say(x, A, 50, 'tinyclaw did celuhark show up')
+    await x.clock.advance(2000)
+    const p: string = x.gem.sttPrompts[0]!
+    expect(p).toContain('People they may mention: "alice", "Ali C", "bob", "barronn85", "celuhark" (')
+    expect(p).not.toContain('carol')
+    expect(p).not.toContain('777')
+  })
+
   test('allowFrom excludes other speakers', async () => {
     const x = h()
     x.discord.access.groups[VC].allowFrom = [A]
@@ -395,6 +412,16 @@ describe('opt-out', () => {
 })
 
 describe('speaking, linking, barge-in', () => {
+  test('what it says is encoded at DISCORD_VOICE_TTS_VOLUME', async () => {
+    const d = mkdtempSync(join(tmpdir(), 'voice-vol-')); dirs.push(d)
+    const sh = join(d, 'ffmpeg.sh'), log = join(d, 'args')
+    writeFileSync(sh, `#!/bin/sh\necho "$@" >> '${log}'\nexec ffmpeg "$@"\n`, { mode: 0o700 })
+    const x = await joined({ DISCORD_VOICE_TTS_VOLUME: '0.5', DISCORD_VOICE_FFMPEG: sh })
+    await x.rt.callTool('voice_speak', { text: 'four pm.' })
+    for (let i = 0; i < 100 && !existsSync(log); i++) await new Promise(r => setTimeout(r, 20))
+    expect(readFileSync(log, 'utf8')).toContain('volume=0.50')
+  })
+
   test('voice_speak: mirrored, linked explicitly via in_reply_to, playback recorded, follow-up window opens', async () => {
     const x = await joined()
     await say(x, A, 50, 'tinyclaw what time is it')
