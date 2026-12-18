@@ -1,5 +1,5 @@
 import { test, expect, describe, beforeAll, afterAll } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { chmodSync, createReadStream, existsSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { spawnSync } from 'child_process'
@@ -141,6 +141,57 @@ describe('ffmpeg for real (local, no network)', () => {
     const r = spawnSync(FFMPEG, playArgs(1), { input: sdp, encoding: 'utf8' })
     expect(r.stdout.length).toBe(0)
     expect(r.stderr).toContain("Format not on whitelist")
+  })
+
+  test('an M4A with its index at the END plays from a seekable fd (from a pipe it produces nothing)', async () => {
+    const m4a = join(dir, 'moov-at-end.m4a')
+    spawnSync(FFMPEG, ['-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=20', '-c:a', 'aac', '-b:a', '128k', '-y', m4a])
+    const piped = transcode(FFMPEG, playArgs(1), readFileSync(m4a))
+    const pipedOut = await collect(piped.stdout)
+    await piped.done.catch(() => {})
+    expect(pipedOut.length).toBeLessThan(1000)                  // the control: the bug as it was
+    const viaFd = transcode(FFMPEG, playArgs(1, 'fd'), { fd: openSync(m4a, 'r') })
+    const out = await collect(viaFd.stdout)
+    await viaFd.done
+    expect(out.length).toBeGreaterThan(100_000)
+    // ...and the fd form is held to its own whitelist: fd input under a pipe whitelist is refused.
+    expect(() => transcode(FFMPEG, playArgs(1), { fd: openSync(m4a, 'r') })).toThrow('not stdin-only')
+  })
+
+  test('a piped SOURCE is destroyed when ffmpeg is killed or exits first (no leaked file descriptor)', async () => {
+    const wav = join(dir, 'long.wav')
+    spawnSync(FFMPEG, ['-v', 'error', '-f', 'lavfi', '-i', 'sine=duration=30', '-y', wav])
+    const a = createReadStream(wav, { highWaterMark: 1024 })
+    const t1 = transcode(FFMPEG, playArgs(1), a)
+    t1.stdout.resume()
+    await new Promise(r => setTimeout(r, 200))
+    t1.kill()
+    await t1.done
+    expect(a.destroyed).toBe(true)
+    const b = createReadStream(wav, { highWaterMark: 1024 })
+    const capped = playArgs(1).map((x, i, arr) => (arr[i - 1] === '-t' ? '0.2' : x))
+    const t2 = transcode(FFMPEG, capped, b)
+    t2.stdout.resume()
+    await t2.done
+    await new Promise(r => setTimeout(r, 50))
+    expect(b.destroyed).toBe(true)
+  })
+
+  test('ffmpeg runs with a minimal environment: the bot\'s variables do not reach it', async () => {
+    const fake = join(dir, 'fake-ffmpeg.sh')
+    const dump = join(dir, 'env.txt')
+    writeFileSync(fake, `#!/bin/sh\nenv > '${dump}'\nexit 0\n`)
+    chmodSync(fake, 0o700)
+    process.env.VOICE_TEST_SHOULD_NOT_LEAK = 'leaked'
+    try {
+      const t = transcode(fake, playArgs(1), Buffer.alloc(0))
+      t.stdout.resume()
+      await t.done
+    } finally { delete process.env.VOICE_TEST_SHOULD_NOT_LEAK }
+    expect(existsSync(dump)).toBe(true)
+    const env = readFileSync(dump, 'utf8')
+    expect(env).not.toContain('VOICE_TEST_SHOULD_NOT_LEAK')
+    expect(env).toContain('PATH=')
   })
 
   test('the -t cap holds on a pipe: a long input is cut at MAX_PLAY_SECONDS', () => {

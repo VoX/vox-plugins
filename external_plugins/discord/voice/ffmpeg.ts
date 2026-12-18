@@ -9,6 +9,7 @@
  */
 
 import { spawn } from 'child_process'
+import { closeSync } from 'fs'
 import type { Readable } from 'stream'
 
 /** Hard cap on what one play can last, in seconds. ffprobe cannot always read a duration from a pipe. */
@@ -52,14 +53,18 @@ export function ttsArgs(rate: number, volume = 1): string[] {
   ]
 }
 
-/** An arbitrary audio file's bytes (any container ffmpeg can probe from a pipe) to Ogg Opus. */
-export function playArgs(volume: number): string[] {
+/**
+ * An arbitrary audio file to Ogg Opus. `src: 'fd'` reads a SEEKABLE file descriptor passed as fd 3 (the only
+ * way an MP4/M4A with its index at the end can be read: from a pipe ffmpeg cannot seek back to it and
+ * produces nothing); `'pipe'` reads stdin.
+ */
+export function playArgs(volume: number, src: 'pipe' | 'fd' = 'pipe'): string[] {
   return [
     ...HEAD,
-    '-protocol_whitelist', 'pipe',
+    '-protocol_whitelist', src === 'fd' ? 'fd' : 'pipe',
     '-format_whitelist', PLAY_FORMATS,
     '-codec_whitelist', PLAY_CODECS,
-    '-i', 'pipe:0',
+    ...(src === 'fd' ? ['-fd', '3', '-i', 'fd:'] : ['-i', 'pipe:0']),
     '-map', '0:a:0',          // first audio stream only: no video, subtitles, data, attachments
     '-vn', '-sn', '-dn',
     '-map_metadata', '-1',
@@ -80,19 +85,35 @@ export type Transcode = {
   kill(): void
 }
 
+/** An open, seekable file descriptor handed to ffmpeg as its fd 3. transcode() closes our copy. */
+export type FdInput = { fd: number }
+
 /**
- * Spawn ffmpeg and feed it `input` (a Buffer, or a Readable that is piped with backpressure). The input
- * is never a path or URL handed to ffmpeg.
+ * Spawn ffmpeg and feed it `input` (a Buffer, a Readable that is piped with backpressure, or an open file
+ * descriptor). The input is never a path or URL handed to ffmpeg. ffmpeg gets a minimal environment (PATH).
  *
  * STDIN ALWAYS ENDS: when the input ends, errors, or is closed — including an input that was already
  * destroyed before we got it (a download that died while queued). Otherwise ffmpeg waits on stdin forever,
  * the player waits on ffmpeg forever, and the queue behind it never moves.
  */
-export function transcode(ffmpegPath: string, args: string[], input: Buffer | Readable): Transcode {
-  if (!args.includes('pipe:0') || args.indexOf('-protocol_whitelist') < 0 || args.indexOf('-protocol_whitelist') > args.indexOf('-i')) {
-    throw new Error('refusing an ffmpeg invocation that is not stdin-only with a protocol whitelist')
+export function transcode(ffmpegPath: string, args: string[], input: Buffer | Readable | FdInput): Transcode {
+  const isFd = !Buffer.isBuffer(input) && typeof (input as FdInput).fd === 'number'
+  const wl = args.indexOf('-protocol_whitelist')
+  const okInput = isFd
+    ? args.includes('fd:') && args[wl + 1] === 'fd' && args[args.indexOf('-fd') + 1] === '3'
+    : args.includes('pipe:0') && args[wl + 1] === 'pipe'
+  if (!okInput || wl < 0 || wl > args.indexOf('-i')) {
+    if (isFd) { try { closeSync((input as FdInput).fd) } catch {} }
+    throw new Error('refusing an ffmpeg invocation that is not stdin-only (or fd-only) with a protocol whitelist')
   }
-  const proc = spawn(ffmpegPath, args, { stdio: ['pipe', 'pipe', 'pipe'] })
+  const env = { PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin' }
+  let proc: ReturnType<typeof spawn>
+  try {
+    proc = spawn(ffmpegPath, args, { stdio: isFd ? ['pipe', 'pipe', 'pipe', (input as FdInput).fd] : ['pipe', 'pipe', 'pipe'], env })
+  } finally {
+    // The child has its own copy now (or never started): ours is closed either way.
+    if (isFd) { try { closeSync((input as FdInput).fd) } catch {} }
+  }
   let stderr = ''
   let killed = false
   let exited = false
@@ -100,20 +121,26 @@ export function transcode(ffmpegPath: string, args: string[], input: Buffer | Re
   // EPIPE on stdin is normal when ffmpeg stops early (`-t`, or the player was stopped): not an error.
   proc.stdin!.on('error', () => {})
   const endStdin = () => { try { proc.stdin!.end() } catch {} }
+  // A piped source is destroyed when ffmpeg goes away first (stop, interrupt, the -t cap): pipe() alone would
+  // leave it — and its file descriptor — open.
+  const src = !Buffer.isBuffer(input) && !isFd ? (input as Readable) : null
+  const dropSource = () => { if (src) { try { src.unpipe(proc.stdin!) } catch {} ; try { src.destroy() } catch {} } }
   if (Buffer.isBuffer(input)) proc.stdin!.end(input)
+  else if (isFd) endStdin()
   else {
     const r = input as Readable & { errored?: unknown; readableEnded?: boolean }
     if (r.destroyed || r.readableEnded || r.errored) endStdin()
     else {
-      input.on('error', endStdin)
-      input.on('close', endStdin)
-      input.pipe(proc.stdin!)
+      r.on('error', endStdin)
+      r.on('close', endStdin)
+      r.pipe(proc.stdin!)
     }
   }
   const done = new Promise<void>((resolve, reject) => {
     proc.on('error', e => { exited = true; reject(new Error(`ffmpeg failed to start (${ffmpegPath}): ${e.message}`)) })
     proc.on('close', (code, signal) => {
       exited = true
+      dropSource()
       // ffmpeg exits 255 on SIGTERM: our own kill is an expected end, not an error to log.
       if (code === 0 || killed) resolve()
       else reject(new Error(`ffmpeg exited ${code ?? signal}: ${stderr.trim().split('\n').slice(0, 3).join(' | ')}`))
@@ -129,6 +156,7 @@ export function transcode(ffmpegPath: string, args: string[], input: Buffer | Re
       killed = true
       // ffmpeg postpones SIGTERM while it is blocked reading an open stdin: end stdin first, then signal,
       // then make sure.
+      dropSource()
       endStdin()
       try { proc.kill('SIGTERM') } catch {}
       const t = setTimeout(() => { if (!exited) { try { proc.kill('SIGKILL') } catch {} } }, KILL_GRACE_MS)
