@@ -381,7 +381,7 @@ without it.
 
 ## Changelog
 
-### Unreleased (branch `feat/voice-channels`)
+### 0.9.0 (2026-12-18): voice channels
 - **Voice channels, opt-in per bot with `DISCORD_VOICE=1`** (off: no import, no intent, no tools, no command). Six
   tools (`voice_join`, `voice_leave`, `voice_status`, `voice_speak`, `voice_play`, `voice_stop`), `/voice
   optout|optin|forget|status`, a `voice` object on `access.json` entries and a `voice` option on `/access`. Listening
