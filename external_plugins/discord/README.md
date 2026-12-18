@@ -149,7 +149,7 @@ promised is what happens: turning on listening, logging (`voice.qa`) or audio (`
 effect only after a new notice says so, and someone told under narrower terms gets a new notice before they are
 captured again; turning them off takes effect at once. Speech still open or being transcribed when the bot leaves,
 or when listening is turned off, is dropped, not delivered. `dmPolicy: "disabled"` turns voice off too.
-The bot leaves after 2 minutes alone, 30 minutes idle, when voice access is removed, when its connection is stuck
+The bot leaves after 2 minutes alone and 30 minutes idle (`DISCORD_VOICE_ALONE_MINUTES` / `_IDLE_MINUTES`, 0 = stay), when voice access is removed, when its connection is stuck
 for a minute, or when someone moves it to another channel, and tells the assistant.
 
 **`/voice`** (registered only with `DISCORD_VOICE=1`; anyone, about themselves): `optout` (stops capture at once,
@@ -184,6 +184,7 @@ but the owner behind a salted hash.
 | `DISCORD_VOICE_DELIVER` | `addressed`; `all` hands the assistant everything said (no name needed) in every voice channel whose own entry does not set `deliver`. The notice says so, and everything said costs a turn |
 | `DISCORD_VOICE_SILENCE_MS` | 1500: the silence that ends an utterance |
 | `DISCORD_VOICE_MERGE_MS` | 2500: utterances from one speaker closer than this arrive as one message |
+| `DISCORD_VOICE_ALONE_MINUTES` / `DISCORD_VOICE_IDLE_MINUTES` | 2 / 30: leave after this long alone, or without anyone speaking. 0 = never |
 | `DISCORD_VOICE_DAILY_MINUTES` | 120 transcribed minutes per UTC day, then listening pauses |
 | `DISCORD_VOICE_FFMPEG` | `ffmpeg` on `PATH` |
 | `DISCORD_VOICE_MEDIA_ROOTS` | extra `:`-separated roots for `voice_play` paths (default: `<bot dir>/media` only); `DISCORD_VOICE_MEDIA_ROOTS_ONLY=1` drops the default |
@@ -383,6 +384,15 @@ portal; if Discord refuses, the error says so and a prefix `query` works
 without it.
 
 ## Changelog
+
+### 0.9.2 (2026-12-18): silence is not speech
+
+- **The transcriber invented sentences from silence** ("Tinyclaw, play some country music." from a mic that was probably muted).
+  Each packet's level is now measured (new dependency `opusscript`, WASM, levels only): an utterance with under 100 ms
+  of sound is `dropped:silence` and never sent, and the transcriber answers in a form that can say "nobody spoke".
+- **Open mics:** a sentence now ends when the person stops TALKING, not when their client stops sending, and barge-in
+  and pausing music need speech rather than packets.
+- `DISCORD_VOICE_ALONE_MINUTES` / `DISCORD_VOICE_IDLE_MINUTES` (2 / 30; 0 = stay).
 
 ### 0.9.1 (2026-12-18): deliver everything, longer pauses
 

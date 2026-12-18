@@ -34,13 +34,12 @@ import type { VoiceConfig } from './config'
 import type { QaKind, QaLog } from './qa'
 import type { VoiceIdAllocator } from './ids'
 import type { DiscordSide, VConn, VoiceLib, VPlayer, VReceiveStream, VResource } from './types'
+import { MIN_VOICED_MS, PREROLL_PACKETS, TAIL_PACKETS, VoiceGate, pcmDb, type PacketDecoder } from './vad'
 
 export const MIN_UTTERANCE_MS = 400
 export const MAX_UTTERANCE_PACKETS = 3000          // 60 s of 20 ms frames
 export const BARGE_IN_PACKETS = 20                 // 0.4 s of continuous speech
 export const BARGE_RESUME_MS = 1500
-export const ALONE_LEAVE_MS = 2 * 60_000
-export const IDLE_LEAVE_MS = 30 * 60_000
 export const NOTICE_TTL_MS = 24 * 3_600_000
 /** Notices are re-posted this long before they would lapse, so a long session never silently stops listening. */
 export const NOTICE_REFRESH_MS = 30 * 60_000
@@ -120,8 +119,21 @@ type OpenUtt = {
   stream: VReceiveStream
   writer: OggOpusWriter
   startedAt: number
+  /** The last packet with VOICE in it: when they actually stopped talking. */
   lastPacketAt: number
+  /** Consecutive voiced packets, for barge-in. */
   run: number
+  /** Level metering for this stream; null = no decoder, every packet counts as voice. */
+  decoder: PacketDecoder | null
+  gate: VoiceGate
+  /** The stream is open but nobody has spoken since it opened or since the last utterance ended. */
+  waiting: boolean
+  /** Packets below the voice level since the last voiced one: kept only if speech resumes, or as a short lead-in/tail. */
+  quiet: Buffer[]
+  voicedMs: number
+  /** Earlier utterances already cut from this same stream (a mic that never stops sending). */
+  cut: number
+  heardPackets: number
   preReady: number
   decryptError: string | null
   discard: boolean
@@ -252,7 +264,8 @@ export class VoiceSession {
       speakerBusy: (u, from, to) => {
         const lo = from - ctx.config.mergeMs, hi = to + ctx.config.mergeMs
         const o = this.open.get(u)
-        if (o && !o.closed && o.startedAt >= lo && o.startedAt <= hi) return true
+        // (a mic that is open but silent is not someone about to finish a sentence)
+        if (o && !o.closed && !o.waiting && o.startedAt >= lo && o.startedAt <= hi) return true
         return (this.inflight.get(u) ?? []).some(x => x.end >= lo && x.start <= hi)
       },
       dunk: () => ctx.discord.dunk(this.channelId),
@@ -471,7 +484,7 @@ export class VoiceSession {
 
   /** SYNCHRONOUS until subscribe(). Do not add an await above it. */
   onSpeakingStart(userId: string): void {
-    if (this.bargePaused === userId && this.bargeTimer !== null) { this.ctx.clearTimer(this.bargeTimer); this.bargeTimer = null }
+    // (packets arriving are not yet speech: with level metering, only voice keeps their song paused)
     if (!this.listening || !this.conn || this.left) return
     if (userId === this.ctx.discord.botUserId()) return
     this.lastActivity = this.ctx.now()
@@ -489,20 +502,39 @@ export class VoiceSession {
 
     const stream = this.conn.subscribe(userId, this.ctx.config.silenceMs)
     const now = this.ctx.now()
-    const u: OpenUtt = { userId, stream, writer: new OggOpusWriter(), startedAt: now, lastPacketAt: now, run: 0, preReady: 0, decryptError: null, discard: false, closed: false, botCheck: null }
+    const decoder = this.ctx.lib.createDecoder()
+    const u: OpenUtt = { userId, stream, writer: new OggOpusWriter(), startedAt: now, lastPacketAt: now, run: 0,
+      decoder, gate: new VoiceGate(), waiting: decoder !== null, quiet: [], voicedMs: 0, cut: 0, heardPackets: 0, preReady: 0, decryptError: null, discard: false, closed: false, botCheck: null }
     this.open.set(userId, u)
     const conn = this.conn
     stream.on('data', pkt => {
       if (u.closed) return
       // Before the DAVE session is ready the library passes packets through still end-to-end encrypted.
       if (!conn.receiveReady()) { u.preReady++; return }
-      if (u.writer.packetCount >= MAX_UTTERANCE_PACKETS) { try { stream.destroy() } catch {} ; return }
-      u.writer.push(pkt)
       const t = this.ctx.now()
+      u.heardPackets++
+      if (!this.isVoice(u, pkt)) {
+        u.quiet.push(pkt)
+        // An open mic keeps sending: their music resumes, and their sentence ends, on silence — not on the packets stopping.
+        this.armUnpause(userId, false)
+        if (u.waiting) { if (u.quiet.length > PREROLL_PACKETS) u.quiet.shift() }
+        else if (t - u.lastPacketAt >= this.ctx.config.silenceMs) this.cutUtterance(u)
+        return
+      }
+      this.lastActivity = t
+      this.cancelUnpause(userId)
+      if (u.waiting) { u.waiting = false; u.startedAt = t - u.quiet.length * 20; u.run = 0 }
+      for (const q of u.quiet) u.writer.push(q)
+      u.quiet = []
+      u.writer.push(pkt)
+      u.voicedMs += 20
       if (t - u.lastPacketAt > 200) u.run = 0
       u.run++
       u.lastPacketAt = t
       if (u.run === BARGE_IN_PACKETS) this.maybeBargeIn(userId)
+      // 60 s without a pause: hand over what there is and keep listening on the same stream. (Destroying it would
+      // lose them until their client next stops sending, which an open mic never does.)
+      if (u.writer.packetCount >= MAX_UTTERANCE_PACKETS) this.cutUtterance(u)
     })
     stream.on('error', e => { u.decryptError = e.message })
     stream.once('end', () => this.closeUtterance(u))
@@ -517,19 +549,47 @@ export class VoiceSession {
     }
   }
 
+  private isVoice(u: OpenUtt, pkt: Buffer): boolean {
+    if (!u.decoder) return true
+    try { return u.gate.push(pcmDb(u.decoder.decode(pkt))) } catch { return true }   // undecodable: let the transcriber judge
+  }
+
+  /** End the current utterance but keep the stream: what follows on it becomes the next one. */
+  private cutUtterance(u: OpenUtt): void {
+    for (const q of u.quiet.slice(0, TAIL_PACKETS)) u.writer.push(q)
+    const seg: OpenUtt = { ...u, closed: true, botCheck: null }
+    const end = this.ctx.now()
+    const check = u.botCheck
+    u.writer = new OggOpusWriter(); u.quiet = u.quiet.slice(-PREROLL_PACKETS)
+    u.startedAt = end; u.voicedMs = 0; u.run = 0; u.preReady = 0; u.heardPackets = 0
+    u.waiting = u.decoder !== null; u.cut++
+    if (check) {
+      void check.then(isBot => { if (!isBot && !u.discard) this.processClosed(seg, end) })
+        .catch(e => this.error('listen', String((e as Error)?.message ?? e)))
+    } else if (!u.discard) this.processClosed(seg, end)
+  }
+
+  /** Their song was paused because they spoke: resume it after 1.5 s without speech. */
+  private armUnpause(userId: string, restart: boolean): void {
+    if (this.bargePaused !== userId) return
+    if (this.bargeTimer !== null) { if (!restart) return; this.ctx.clearTimer(this.bargeTimer) }
+    this.bargeTimer = this.ctx.setTimer(() => {
+      this.bargeTimer = null
+      if (this.bargePaused === userId) { this.bargePaused = null; this.bargePauseWhenPlaying = false; this.player.unpause() }
+    }, BARGE_RESUME_MS)
+  }
+
+  private cancelUnpause(userId: string): void {
+    if (this.bargePaused === userId && this.bargeTimer !== null) { this.ctx.clearTimer(this.bargeTimer); this.bargeTimer = null }
+  }
+
   onSpeakingEnd(userId: string): void {
     const un = this.unsub.get(userId)
     if (un) {
       if (un.timer !== null) this.ctx.clearTimer(un.timer)
       un.timer = this.ctx.setTimer(() => this.closeUnsubscribed(userId), this.ctx.config.silenceMs)
     }
-    if (this.bargePaused === userId) {
-      if (this.bargeTimer !== null) this.ctx.clearTimer(this.bargeTimer)
-      this.bargeTimer = this.ctx.setTimer(() => {
-        this.bargeTimer = null
-        if (this.bargePaused === userId) { this.bargePaused = null; this.bargePauseWhenPlaying = false; this.player.unpause() }
-      }, BARGE_RESUME_MS)
-    }
+    this.armUnpause(userId, true)
   }
 
   /** Someone we don't capture is talking: time it from speaking events only, and record why. */
@@ -567,7 +627,10 @@ export class VoiceSession {
     if (u.closed) return
     u.closed = true
     this.open.delete(u.userId)
+    try { u.decoder?.close() } catch {}
     if (u.discard) return   // a bot: never recorded, never transcribed
+    if (u.waiting && u.cut > 0) return   // the silence after their last utterance: already accounted for
+    if (!u.waiting) for (const q of u.quiet.slice(0, TAIL_PACKETS)) u.writer.push(q)
     const end = this.ctx.now()
     if (u.botCheck) {
       const check = u.botCheck
@@ -586,12 +649,17 @@ export class VoiceSession {
 
   private processClosed(u: OpenUtt, end: number): void {
     const durationMs = u.writer.durationMs
+    // Packets came but nobody spoke: a muted headset, a quiet room. Never sent to the transcriber, which makes
+    // words up for it.
+    const silent = u.decoder !== null && u.heardPackets * 20 >= MIN_UTTERANCE_MS && u.voicedMs < MIN_VOICED_MS
     const start = u.startedAt
     const id = this.ctx.uttId()
     let outcome: string | null = null
     if (this.ctx.optedOut(u.userId)) outcome = 'dropped:optout_midway'
     else if (this.stopped()) outcome = this.stopped()
+    else if (!voiceSpeakerAllowed(this.policy, u.userId)) outcome = 'dropped:excluded'   // an open mic outlives a policy change
     else if (u.decryptError) outcome = 'dropped:decrypt'
+    else if (silent) outcome = 'dropped:silence'
     else if (durationMs < MIN_UTTERANCE_MS) outcome = 'dropped:short'
     else if (this.ctx.capReached()) outcome = 'dropped:cap'
     else if (this.ctx.userCapReached(u.userId)) outcome = 'dropped:user_cap'
@@ -600,7 +668,7 @@ export class VoiceSession {
     const audioName = audio && this.consent.qaAudio && this.consent.qa ? this.ctx.qa.saveAudio(id, audio) : null
     const base = { id, user_id: u.userId, user: this.ctx.discord.username(u.userId), start: iso(start), end: iso(end), duration_ms: durationMs }
     // An opted-out speaker leaves only what the plan allows: who, when, how long.
-    this.qa('utterance', outcome === 'dropped:optout_midway' ? base : { ...base, last_packet: iso(u.lastPacketAt), audio: audioName, pre_ready_dropped: u.preReady })
+    this.qa('utterance', outcome === 'dropped:optout_midway' ? base : { ...base, last_packet: iso(u.lastPacketAt), ...(u.decoder ? { voiced_ms: u.voicedMs, heard_ms: u.heardPackets * 20 } : {}), audio: audioName, pre_ready_dropped: u.preReady })
     if (outcome !== null) {
       this.qa('outcome', { id, user_id: u.userId, outcome })
       if (outcome === 'dropped:decrypt') this.noteDecryptError(u.decryptError!, id)
@@ -1214,10 +1282,12 @@ export class VoiceSession {
     void this.applyPolicy(policy).catch(e => this.error('policy', String((e as Error)?.message ?? e)))
     if (this.humansPresent().length === 0) {
       this.aloneSince ??= now
-      if (now - this.aloneSince >= ALONE_LEAVE_MS) { void this.leave('alone').catch(e => this.error('leave', String((e as Error)?.message ?? e))); return }
+      const alone = this.ctx.config.aloneMinutes * 60_000
+      if (alone > 0 && now - this.aloneSince >= alone) { void this.leave('alone').catch(e => this.error('leave', String((e as Error)?.message ?? e))); return }
     } else this.aloneSince = null
     if (this.checkMoved()) return
-    if (now - this.lastActivity >= IDLE_LEAVE_MS && !this.current && this.queue.length === 0) { void this.leave('idle').catch(e => this.error('leave', String((e as Error)?.message ?? e))); return }
+    const idle = this.ctx.config.idleMinutes * 60_000
+    if (idle > 0 && now - this.lastActivity >= idle && !this.current && this.queue.length === 0) { void this.leave('idle').catch(e => this.error('leave', String((e as Error)?.message ?? e))); return }
     // A connection stuck outside Ready (signalling/connecting with no way back) is given up on.
     if (this.conn && this.conn.status() !== 'ready') {
       this.notReadySince ??= now
@@ -1225,7 +1295,7 @@ export class VoiceSession {
     } else this.notReadySince = null
     if (!this.ctx.capReached()) this.capNotified = false
     // A stream the library never ended (should not happen; the cap is 60 s) is closed here.
-    for (const u of [...this.open.values()]) if (now - u.startedAt > 65_000) { try { u.stream.destroy() } catch {} ; this.closeUtterance(u) }
+    for (const u of [...this.open.values()]) if (!u.waiting && now - u.startedAt > 65_000) { try { u.stream.destroy() } catch {} ; this.closeUtterance(u) }
     // Notices are refreshed before they lapse, so a long session never silently stops listening to someone.
     if (this.listening) {
       for (const u of this.humansPresent()) {

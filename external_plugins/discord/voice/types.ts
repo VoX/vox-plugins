@@ -10,6 +10,7 @@
 import type { Readable } from 'stream'
 import type { GroupPolicyLike } from '../lib'
 import type { DunkLike } from './access'
+import type { PacketDecoder } from './vad'
 
 export type ConnStatus = 'signalling' | 'connecting' | 'ready' | 'disconnected' | 'destroyed'
 
@@ -58,6 +59,8 @@ export interface VPlayer {
 export interface VoiceLib {
   join(opts: { guildId: string; channelId: string; adapterCreator: unknown }): VConn
   createPlayer(): VPlayer
+  /** A fresh Opus decoder for one speaker's level metering, or null if none loads (then every packet counts as voice). */
+  createDecoder(): PacketDecoder | null
   /** Resolves true once `conn` is in one of `statuses`, false after `ms`. */
   waitStatus(conn: VConn, statuses: ConnStatus[], ms: number): Promise<boolean>
 }

@@ -16,6 +16,7 @@ import { loadVoiceConfig, type VoiceConfig } from './config'
 import type { FetchLike } from './gemini'
 import type { ConnStatus, DiscordSide, VConn, VoiceLib, VPlayer, VReceiveStream } from './types'
 import type { QaRecord } from './qa'
+import type { PacketDecoder } from './vad'
 
 export const GUILD = '900000000000000001'
 export const VC = '900000000000000002'
@@ -138,6 +139,9 @@ export class FakeLib implements VoiceLib {
     if (this.readyOnJoin) c.st = 'ready'
     return c
   }
+  /** null = no level metering (every packet is voice), as the older tests assume. */
+  decoder: (() => PacketDecoder) | null = null
+  createDecoder(): PacketDecoder | null { return this.decoder ? this.decoder() : null }
   createPlayer(): VPlayer { const p = new FakePlayer(); this.players.push(p); return p }
   async waitStatus(conn: VConn, statuses: ConnStatus[]): Promise<boolean> { return statuses.includes(conn.status()) }
   get conn(): FakeConn { return this.conns[this.conns.length - 1]! }
@@ -221,7 +225,7 @@ export function geminiMock(): GeminiMock {
       m.sttPrompts.push(String(body.contents?.[0]?.parts?.[0]?.text ?? ''))
       const next = m.stt.shift() ?? ''
       const text = typeof next === 'function' ? await next() : next
-      return { ok: true, status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text }] } }] }) }
+      return { ok: true, status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ speech: text !== '', text }) }] } }] }) }
     },
   }
   return m

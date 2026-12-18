@@ -243,7 +243,7 @@ export function computeFlags(all: QaRecord[], o: ReportOptions): { flags: Flag[]
     const oc = outcomeOf(m, id)
     const sp = bySpeaker.get(s(u.user_id)) ?? { total: 0, dropped: 0, ids: [] }
     sp.total++
-    if (oc.startsWith('dropped:') && !['dropped:cap', 'dropped:user_cap', 'dropped:optout_midway', 'dropped:left', 'dropped:excluded', 'dropped:no_notice'].includes(oc)) { sp.dropped++; sp.ids.push(id) }
+    if (oc.startsWith('dropped:') && !['dropped:silence', 'dropped:cap', 'dropped:user_cap', 'dropped:optout_midway', 'dropped:left', 'dropped:excluded', 'dropped:no_notice'].includes(oc)) { sp.dropped++; sp.ids.push(id) }
     bySpeaker.set(s(u.user_id), sp)
     if (m.transcript.has(id) || oc === 'dropped:stt_error') { sttTotal++; if (oc === 'dropped:stt_error') sttErrIds.push(id) }
   }

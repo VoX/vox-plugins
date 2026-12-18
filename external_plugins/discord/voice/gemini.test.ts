@@ -28,7 +28,7 @@ function mockFetch(respond: (c: Call) => { status: number; body: string }): { fe
   }
   return { fetch, calls }
 }
-const sttOk = (text: string) => JSON.stringify({ candidates: [{ content: { parts: [{ text }] } }] })
+const sttOk = (text: string, speech = true) => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ speech, text }) }] } }] })
 
 describe('key file', () => {
   test('reads GEMINI_API_KEY (quoted, export, or a bare single line)', () => {
@@ -79,8 +79,10 @@ describe('transcribe', () => {
     expect(b.generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'minimal' })
     expect(m.calls[1]!.body.generationConfig.thinkingConfig).toEqual({ thinkingBudget: 0 })
     expect(b.contents[0].parts[1].inline_data).toEqual({ mime_type: 'audio/ogg', data: Buffer.from([1, 2, 3]).toString('base64') })
-    expect(b.contents[0].parts[0].text).toBe('Transcribe this speech verbatim; output only the words. Speakers may address a voice bot by name: "tinyclaw" or "tiny claw" (spell it that way). If there is no speech, output nothing.')
-    expect(sttPrompt([])).toBe('Transcribe this speech verbatim; output only the words. If there is no speech, output nothing.')
+    expect(b.contents[0].parts[0].text).toBe('Transcribe this recording verbatim, every word that is spoken, from the first to the last. Speakers may address a voice bot by name: "tinyclaw" or "tiny claw" (spell it that way). If nobody speaks in it (silence, breathing, background noise), set speech to false and text to "".')
+    expect(sttPrompt([])).not.toContain('by name')
+    expect(b.generationConfig.responseMimeType).toBe('application/json')
+    expect(b.generationConfig.responseSchema.required).toEqual(['speech', 'text'])
     expect(b.generationConfig.temperature).toBeUndefined()
     expect(b.generationConfig.maxOutputTokens).toBe(1024)
     expect(sttThinkingConfig('gemini-2.5-pro')).toEqual({ thinkingBudget: 128 })
@@ -123,7 +125,13 @@ describe('transcribe', () => {
     await expect(run({ candidates: [{ finishReason: 'SAFETY' }] })).rejects.toThrow('ended with SAFETY')
     await expect(run({ candidates: [{ finishReason: 'RECITATION', content: { parts: [] } }] })).rejects.toThrow('RECITATION')
     await expect(run({ candidates: [{ finishReason: 'MAX_TOKENS', content: { parts: [{ text: 'tinyclaw please delete the' }] } }] })).rejects.toThrow('MAX_TOKENS')
-    expect((await run({ candidates: [{ finishReason: 'STOP', content: { parts: [{ text: 'x'.repeat(5000) }] } }] })).text.length).toBe(MAX_TRANSCRIPT_CHARS)
+    expect((await run({ candidates: [{ finishReason: 'STOP', content: { parts: [{ text: JSON.stringify({ speech: true, text: 'x'.repeat(5000) }) }] } }] })).text.length).toBe(MAX_TRANSCRIPT_CHARS)
+  })
+  test('speech:false is no speech, whatever text came with it; an answer that is not the JSON asked for is an ERROR', async () => {
+    const run = (body: string) => transcribe({ fetch: mockFetch(() => ({ status: 200, body })).fetch, keyFile, model: 'gemini-3.5-flash-lite', audio: Buffer.from('a'), botNames: [] })
+    expect((await run(sttOk('tinyclaw, play some country music', false))).text).toBe('')
+    expect((await run(sttOk('tinyclaw, play some country music', true))).text).toBe('tinyclaw, play some country music')
+    await expect(run(JSON.stringify({ candidates: [{ finishReason: 'STOP', content: { parts: [{ text: 'tinyclaw set an alarm' }] } }] }))).rejects.toThrow('not the JSON')
   })
   test('a timeout while READING the body says so', async () => {
     const slow: FetchLike = async (_u, init) => ({ ok: true, status: 200, text: () => new Promise<string>((_, rej) => init.signal?.addEventListener('abort', () => rej(new Error('The operation was aborted.')))) })

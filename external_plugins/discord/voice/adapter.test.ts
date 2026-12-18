@@ -10,11 +10,11 @@ const dirs: string[] = []
 afterAll(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }) })
 
 describe('real @discordjs/voice, no network', () => {
-  test('loads dynamically; Ogg Opus from our ffmpeg demuxes into Opus packets with NO Opus library installed', async () => {
+  test('loads dynamically; Ogg Opus from our ffmpeg demuxes into Opus packets with no NATIVE Opus library installed', async () => {
     const V = await import('@discordjs/voice')
     const report = V.generateDependencyReport()
     expect(report).toContain('@discordjs/opus: not found')
-    expect(report).toContain('opusscript: not found')
+    expect(report).toContain('opusscript: 0.1.1')   // WASM, for level metering only
     expect(report).toMatch(/@snazzah\/davey: 0\.1\.\d+/)
     const pcm = Buffer.alloc(24000 * 2)   // 1 s
     for (let i = 0; i < 24000; i++) pcm.writeInt16LE(Math.round(Math.sin(i / 8) * 6000), i * 2)

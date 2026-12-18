@@ -37,6 +37,9 @@ export type VoiceConfig = {
   silenceMs: number
   /** Utterances from one speaker less than this apart are delivered as one message. Never under silenceMs. */
   mergeMs: number
+  /** Minutes alone, and minutes without anyone speaking, before the bot leaves on its own. 0 = stay. */
+  aloneMinutes: number
+  idleMinutes: number
   ffmpegPath: string
   /** Roots voice_play may read files from. Each is realpath'd at check time. */
   mediaRoots: string[]
@@ -92,6 +95,8 @@ export function loadVoiceConfig(env: Record<string, string | undefined>, ctx: Co
     // three messages at 0.8 s / 1.2 s.
     silenceMs,
     mergeMs: Math.max(silenceMs, num(env.DISCORD_VOICE_MERGE_MS, 2500, 300, 10_000)),
+    aloneMinutes: num(env.DISCORD_VOICE_ALONE_MINUTES, 2, 0, 24 * 60),
+    idleMinutes: num(env.DISCORD_VOICE_IDLE_MINUTES, 30, 0, 24 * 60),
     ffmpegPath: env.DISCORD_VOICE_FFMPEG?.trim() || 'ffmpeg',
     mediaRoots: env.DISCORD_VOICE_MEDIA_ROOTS_ONLY === '1' ? extraRoots : [...defaultRoots, ...extraRoots],
     digest: env.DISCORD_VOICE_DIGEST === '1',

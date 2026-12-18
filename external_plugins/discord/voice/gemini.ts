@@ -124,7 +124,8 @@ export function sttPrompt(botNames: readonly string[]): string {
   const hint = names.length
     ? ` Speakers may address a voice bot by name: ${names.map(n => `"${n}"`).join(' or ')} (spell it that way).`
     : ''
-  return `Transcribe this speech verbatim; output only the words.${hint} If there is no speech, output nothing.`
+  return `Transcribe this recording verbatim, every word that is spoken, from the first to the last.${hint} ` +
+    'If nobody speaks in it (silence, breathing, background noise), set speech to false and text to "".'
 }
 
 /**
@@ -142,6 +143,19 @@ export function sttThinkingConfig(model: string): Record<string, unknown> | null
 export const STT_MAX_OUTPUT_TOKENS = 1024
 /** Longest transcript ever handed on (a model gone wrong must not deliver an essay). */
 export const MAX_TRANSCRIPT_CHARS = 2000
+
+/**
+ * The answer is structured so that "nobody spoke" is something the model can SAY. Asked for plain text and told to
+ * output nothing, it invented words 19 times out of 19 on a silent and a near-silent clip ("Tiny claw, set alarm for
+ * 6:00 a.m."). With this prompt and schema: 0 of 30 on silence and noise, and 55 of 55 on 11 real clips came back
+ * with words (2026-12-18).
+ */
+const STT_SCHEMA = {
+  type: 'OBJECT',
+  properties: { speech: { type: 'BOOLEAN' }, text: { type: 'STRING' } },
+  required: ['speech', 'text'],
+  propertyOrdering: ['speech', 'text'],
+}
 
 export async function transcribe(opts: {
   fetch: FetchLike
@@ -164,6 +178,8 @@ export async function transcribe(opts: {
       ] }],
       generationConfig: {
         maxOutputTokens: STT_MAX_OUTPUT_TOKENS,
+        responseMimeType: 'application/json',
+        responseSchema: STT_SCHEMA,
         ...(sttThinkingConfig(opts.model) ? { thinkingConfig: sttThinkingConfig(opts.model) } : {}),
       },
     },
@@ -178,7 +194,11 @@ export async function transcribe(opts: {
     throw new Error(`gemini ${opts.model}: transcription ended with ${finish}`)
   }
   const parts = cand?.content?.parts
-  const raw = Array.isArray(parts) ? parts.map((p: any) => (typeof p?.text === 'string' && !p?.thought ? p.text : '')).join('').trim() : ''
+  const answer = Array.isArray(parts) ? parts.map((p: any) => (typeof p?.text === 'string' && !p?.thought ? p.text : '')).join('').trim() : ''
+  if (!answer) return { text: '', ms: Date.now() - t0 }
+  let said: { speech?: unknown; text?: unknown }
+  try { said = JSON.parse(answer) } catch { throw new Error(`gemini ${opts.model}: transcription was not the JSON asked for`) }
+  const raw = said?.speech === true && typeof said.text === 'string' ? said.text.trim() : ''
   const text = raw.length > MAX_TRANSCRIPT_CHARS ? raw.slice(0, MAX_TRANSCRIPT_CHARS) : raw
   return { text, ms: Date.now() - t0 }
 }

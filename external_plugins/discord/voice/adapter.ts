@@ -12,6 +12,7 @@ import type * as DV from '@discordjs/voice'
 import type { Readable } from 'stream'
 import type { AccessLike, ConnStatus, DiscordSide, Health, VConn, VoiceLib, VPlayer } from './types'
 import type { DunkLike } from './access'
+import type { PacketDecoder } from './vad'
 
 const RAW = Symbol('raw')
 
@@ -45,8 +46,28 @@ export function receiveReady(c: { state: unknown }): boolean {
   return dave.protocolVersion === 0 || dave.session?.ready === true
 }
 
+/**
+ * opusscript: Opus compiled to WASM, so no second native module. Only levels are read from what it decodes; the
+ * packets themselves go to the transcriber untouched. If it cannot load, listening still works without the gate.
+ */
+async function loadDecoderFactory(): Promise<() => PacketDecoder | null> {
+  try {
+    const { default: OpusScript } = await import('opusscript')
+    return () => {
+      try {
+        const d = new OpusScript(48_000, 1, OpusScript.Application.VOIP)
+        return {
+          decode: pkt => { const o = d.decode(pkt); return new Int16Array(o.buffer, o.byteOffset, o.length >> 1) },
+          close: () => { try { d.delete() } catch {} },
+        }
+      } catch { return null }
+    }
+  } catch { return () => null }
+}
+
 export async function loadVoiceLib(): Promise<VoiceLib> {
   const V = await import('@discordjs/voice')
+  const createDecoder = await loadDecoderFactory()
   const wrapConn = (c: DV.VoiceConnection): WithRaw<VConn, DV.VoiceConnection> => ({
     [RAW]: c,
     status: () => c.state.status as ConnStatus,
@@ -61,6 +82,7 @@ export async function loadVoiceLib(): Promise<VoiceLib> {
     destroy: () => { if (c.state.status !== V.VoiceConnectionStatus.Destroyed) c.destroy() },
   })
   return {
+    createDecoder,
     join: ({ guildId, channelId, adapterCreator }) => wrapConn(V.joinVoiceChannel({
       guildId, channelId,
       adapterCreator: adapterCreator as DV.DiscordGatewayAdapterCreator,
