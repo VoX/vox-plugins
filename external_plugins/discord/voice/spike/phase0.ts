@@ -10,7 +10,8 @@
  * (Node >= 22.18 strips the types itself; this file and the modules it imports use erasable syntax only.)
  *
  * Token: ONLY from DISCORD_VOICE_TEST_TOKEN. Refused if it equals DISCORD_BOT_TOKEN (the live bot). Never
- * printed. With --expect-bot-id, the run aborts unless the logged-in user is that id.
+ * printed. --expect-bot-id (or VOICE_SPIKE_EXPECT_BOT_ID) is REQUIRED: the run aborts unless the logged-in user
+ * is that id, so a live bot's token pasted by mistake cannot run the spike.
  * Gemini (optional): DISCORD_VOICE_KEY_FILE = a 0600 file holding GEMINI_API_KEY. With it, step 2 speaks
  * real TTS and step 3 transcribes; without it step 2 plays a tone and step 3 saves the audio only.
  *
@@ -20,7 +21,8 @@
  *   --step4-min 3           how long step 4 watches people come and go
  *   --hold-min 10           step 7's hold
  *   --confirm-sec 60        how long to wait for a ✅/❌ reaction on the human-checked steps
- *   --out <dir>             results dir (default voice/spike/out/<stamp>-<runtime>/, gitignored)
+ *   --out <dir>             results dir (default ~/.local/state/claude-voice/spike/<stamp>-<runtime>/; refused
+ *                           inside a git work tree — the results hold transcripts of people)
  *   --audio-dir <dir>       where utterance .ogg files go (default ~/.local/state/claude-voice/spike/<stamp>/;
  *                           refused inside a git work tree)
  *   --ffmpeg <path>         default $DISCORD_VOICE_FFMPEG or `ffmpeg` on PATH (ffprobe beside it, or on PATH)
@@ -33,13 +35,12 @@ import { Client, GatewayIntentBits, ChannelType, type Message, type TextBasedCha
 import * as V from '@discordjs/voice'
 import { appendFileSync, mkdirSync, writeFileSync, readFileSync } from 'fs'
 import { homedir } from 'os'
-import { dirname, join, resolve } from 'path'
-import { fileURLToPath } from 'url'
+import { join, resolve } from 'path'
 import { spawnSync } from 'child_process'
 import { performance } from 'perf_hooks'
 import { OggOpusWriter } from '../ogg.ts'
 import { matchName } from '../names.ts'
-import { transcribe, synthesize, type FetchLike } from '../gemini.ts'
+import { transcribe, synthesize, synthesizeStream, type FetchLike } from '../gemini.ts'
 import { transcode, ttsArgs } from '../ffmpeg.ts'
 import { gitWorkTreeOf } from '../config.ts'
 
@@ -50,7 +51,6 @@ function arg(name: string, envName?: string): string | undefined {
   if (i >= 0 && i + 1 < argv.length) return argv[i + 1]
   return envName ? process.env[envName] : undefined
 }
-const HERE = dirname(fileURLToPath(import.meta.url))
 const RUNTIME = typeof (globalThis as any).Bun !== 'undefined' ? `bun-${(globalThis as any).Bun.version}` : `node-${process.versions.node}`
 const STAMP = new Date().toISOString().replace(/[:.]/g, '-')
 const GUILD = arg('guild', 'VOICE_SPIKE_GUILD')
@@ -62,7 +62,7 @@ STEPS.add(1)
 const STEP4_MIN = Number(arg('step4-min') ?? 3)
 const HOLD_MIN = Number(arg('hold-min') ?? 10)
 const CONFIRM_SEC = Number(arg('confirm-sec') ?? 60)
-const OUT = resolve(arg('out') ?? join(HERE, 'out', `${STAMP}-${RUNTIME}`))
+const OUT = resolve(arg('out') ?? join(homedir(), '.local', 'state', 'claude-voice', 'spike', `${STAMP}-${RUNTIME}`))
 const AUDIO_DIR = resolve(arg('audio-dir') ?? join(homedir(), '.local', 'state', 'claude-voice', 'spike', `${STAMP}-${RUNTIME}`))
 const FFMPEG = arg('ffmpeg') ?? process.env.DISCORD_VOICE_FFMPEG ?? 'ffmpeg'
 const FFPROBE = FFMPEG.endsWith('ffmpeg') && FFMPEG.includes('/') ? FFMPEG.replace(/ffmpeg$/, 'ffprobe') : 'ffprobe'
@@ -77,6 +77,8 @@ const TOKEN = process.env.DISCORD_VOICE_TEST_TOKEN
 if (!TOKEN) die('DISCORD_VOICE_TEST_TOKEN is not set (the TEST application\'s token; the live bot token is never used)')
 if (process.env.DISCORD_BOT_TOKEN && process.env.DISCORD_BOT_TOKEN === TOKEN) die('DISCORD_VOICE_TEST_TOKEN is the live bot\'s token — refusing')
 if (gitWorkTreeOf(AUDIO_DIR)) die(`--audio-dir ${AUDIO_DIR} is inside a git work tree; recordings must not live in a repo`)
+if (gitWorkTreeOf(OUT)) die(`--out ${OUT} is inside a git work tree; the results hold transcripts and must not live in a repo`)
+if (!EXPECT_BOT || !snow.test(EXPECT_BOT)) die('--expect-bot-id <test app bot user id> is required (or VOICE_SPIKE_EXPECT_BOT_ID)')
 mkdirSync(OUT, { recursive: true, mode: 0o700 })
 mkdirSync(AUDIO_DIR, { recursive: true, mode: 0o700 })
 
@@ -154,7 +156,8 @@ type Utt = {
   writer: OggOpusWriter; file: string | null; bytes: number; decodeOk: boolean | null; transcript: string | null
 }
 let conn: any = null
-const player = V.createAudioPlayer({ behaviors: { noSubscriber: V.NoSubscriberBehavior.Pause } })
+// Same missed-frame allowance as the plugin's player (adapter.ts): a streamed answer survives a network hiccup.
+const player = V.createAudioPlayer({ behaviors: { noSubscriber: V.NoSubscriberBehavior.Pause, maxMissedFrames: 250 } })
 player.on('error', e => log('player_error', { error: e.message }))
 const bots = new Map<string, boolean>()
 const utterances: Utt[] = []
@@ -331,7 +334,32 @@ async function step1(): Promise<boolean> {
 }
 
 async function step2(): Promise<void> {
-  const s = await speak('<sigh> testclaw, phase zero, step two. If you can hear me, react with a check mark in the text channel.')
+  const line = '<sigh> testclaw, phase zero, step two. If you can hear me, react with a check mark in the text channel.'
+  // With a key: the plugin's REAL path — streamed TTS piped into ffmpeg as it arrives, through the player with
+  // the plugin's missed-frame allowance — and the time to first audio. Without one: a tone.
+  if (KEY_FILE) {
+    const msg = await post('step 2: playing STREAMED TTS now — react ✅ if you heard it whole, ❌ if not or if it cut off')
+    const t0 = performance.now()
+    let streamErr: string | null = null, firstAudioMs: number | null = null
+    let p = { played: false, ms: 0 }
+    try {
+      const st = await synthesizeStream({ fetch: fetch as unknown as FetchLike, keyFile: KEY_FILE, model: process.env.DISCORD_VOICE_TTS_MODEL ?? 'gemini-3.8-flash-lite-tts', voice: process.env.DISCORD_VOICE_TTS_VOICE ?? 'Leda', text: line, style: process.env.DISCORD_VOICE_TTS_STYLE ?? 'dry deadpan, a little weary, quick' })
+      st.done.catch(e => { streamErr = (e as Error).message })
+      const tc = transcode(FFMPEG, ttsArgs(st.rate), st.pcm)
+      const playing = playOgg(tc.stdout, 60_000)
+      const startWait = performance.now() + 15_000
+      while (player.state.status !== V.AudioPlayerStatus.Playing && performance.now() < startWait) await sleep(20)
+      if (player.state.status === V.AudioPlayerStatus.Playing) firstAudioMs = Math.round(performance.now() - t0)
+      p = await playing
+      tc.kill()
+    } catch (e) { streamErr = (e as Error).message }
+    const heard = await confirm(msg)
+    record({ step: 2, name: 'play streamed TTS; listeners hear it whole', pass: p.played && p.ms > 500 && !streamErr ? heard : false, details: {
+      source: 'tts-stream', first_audio_ms: firstAudioMs, played: p.played, playback_ms: p.ms, stream_error: streamErr, human_heard: heard,
+    } })
+    return
+  }
+  const s = await speak(line)
   const msg = await post(`step 2: playing ${s.source === 'tts' ? 'TTS' : 'a 3 s tone (no Gemini key)'} now — react ✅ if you heard it, ❌ if not`)
   const tc = transcode(FFMPEG, ttsArgs(s.rate), s.pcm)
   const p = await playOgg(tc.stdout, 60_000)
