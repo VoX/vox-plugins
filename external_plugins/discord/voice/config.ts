@@ -20,6 +20,8 @@ export type VoiceConfig = {
   sttModel: string
   ttsModel: string
   ttsVoice: string
+  /** One short delivery string sent as annotations[0].style; '' for none. */
+  ttsStyle: string
   /** Transcribed minutes per UTC day before listening pauses (decision 7: 120). */
   dailyMinutes: number
   ffmpegPath: string
@@ -61,9 +63,12 @@ export function loadVoiceConfig(env: Record<string, string | undefined>, ctx: Co
     qaDir,
     qaDays: num(env.DISCORD_VOICE_QA_DAYS, 30, 1, 365),
     qaAudioDays: num(env.DISCORD_VOICE_QA_AUDIO_DAYS, 7, 1, 30),
-    sttModel: env.DISCORD_VOICE_STT_MODEL?.trim() || 'gemini-2.5-flash',
-    ttsModel: env.DISCORD_VOICE_TTS_MODEL?.trim() || 'gemini-3.1-flash-tts-preview',
+    // Measured 2026-12-18 (parent, VoX's 8 real clips): 3.5 Flash-Lite as fast as 2.5 Flash (0.77 s median)
+    // and right on every clip with the name hint; 3.8 Flash-Lite TTS streams first audio at ~0.87 s.
+    sttModel: env.DISCORD_VOICE_STT_MODEL?.trim() || 'gemini-3.5-flash-lite',
+    ttsModel: env.DISCORD_VOICE_TTS_MODEL?.trim() || 'gemini-3.8-flash-lite-tts',
     ttsVoice: env.DISCORD_VOICE_TTS_VOICE?.trim() || 'Leda',
+    ttsStyle: env.DISCORD_VOICE_TTS_STYLE !== undefined ? env.DISCORD_VOICE_TTS_STYLE.trim() : 'dry deadpan, a little weary, quick',
     dailyMinutes: num(env.DISCORD_VOICE_DAILY_MINUTES, 120, 0, 24 * 60),
     ffmpegPath: env.DISCORD_VOICE_FFMPEG?.trim() || 'ffmpeg',
     mediaRoots: env.DISCORD_VOICE_MEDIA_ROOTS_ONLY === '1' ? extraRoots : [...defaultRoots, ...extraRoots],

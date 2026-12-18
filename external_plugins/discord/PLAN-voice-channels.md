@@ -7,7 +7,8 @@ discord voice channel. Can you write up a full plan for that and review it". The
 also I want you to build in some quality assurance data collection, like for example transcribing everything to a log
 that can be later reviewed to ensure the bot is recieving and responding appropriately."
 
-Status: **plan only, nothing implemented.** Written against `external_plugins/discord/` at `6c5ba80` (plugin `0.8.10`,
+Status: **implemented on branch `feat/voice-channels` (Phases 1-3, not rolled out); Phase 0 run live under Bun
+2026-12-18.** §12 lists what changed while building it. Originally written against `external_plugins/discord/` at `6c5ba80` (plugin `0.8.10`,
 package `0.2.11`). Library facts are from `@discordjs/voice 0.19.2` / `prism-media 1.3.5` / `discord.js` source,
 installed for inspection only.
 
@@ -34,7 +35,7 @@ installed for inspection only.
   - **Nothing is captured until the notice is posted in the channel's text chat.**
   - Each speaker is subscribed synchronously on the speaking event and cut at ~0.8 s of silence.
   - Packets arrive already decrypted, so they are wrapped as Ogg Opus without decoding.
-  - Transcription is Gemini 2.5 Flash with thinking off.
+  - Transcription is Gemini 3.5 Flash-Lite (minimal thinking) with a name hint from `voice.names`.
 - **Delivery:** a channel notification to Claude (`voice: "1"`) carries only:
   - speech that names the bot (a per-channel `voice.names` list, fuzzy-matched), or
   - speech from the person the bot is answering, within 30 s of its playback ending.
@@ -45,8 +46,8 @@ installed for inspection only.
   - session health and errors.
 
   A report script turns it into a timeline plus six flags. Opted-out people are never transcribed.
-- **Speaking:** TTS (Gemini 3.1 Flash TTS) or a file goes through `ffmpeg` (stdin to stdout, protocol-whitelisted,
-  length-capped) into Ogg Opus, then `@discordjs/voice`.
+- **Speaking:** TTS (Gemini 3.8 Flash-Lite TTS through the Interactions API, streamed) or a file goes through `ffmpeg`
+  (stdin to stdout, protocol-whitelisted, length-capped) into Ogg Opus, then `@discordjs/voice`.
   - Volume is set at transcode time.
   - Barge-in: when the person being answered speaks for 0.4 s, TTS stops and music pauses.
   - No Opus library is needed; the only native module is the DAVE (E2EE) library.
@@ -90,7 +91,13 @@ installed for inspection only.
 | `BaseGuildVoiceChannel.members` skips voice states with no cached member | `discord.js/src/structures/BaseGuildVoiceChannel.js` | Presence comes from `guild.voiceStates.cache`; bot-ness is resolved separately (§2.2). |
 | Discord requires DAVE for bots in voice since 2026-03-01 | Discord voice docs; blog "Bringing DAVE to all Discord platforms" | Non-negotiable. |
 | Probe under Bun on this arm64 box: the library loads, AES-256-GCM is native, its nested davey 0.1.12 arm64 build loads, UDP binds | scratch probe, 12-17 | Shows loading only. The probe also had an unused top-level davey 0.2.1; Phase 0 uses the plugin's real tree. |
-| The `transcribe-voice` skill sets no thinking budget; `voice-message` puts the key in the URL query | `skills/*/SKILL.md` | The plugin uses `thinkingBudget: 0`, and sends the key only as a header. |
+| The `transcribe-voice` skill sets no thinking budget; `voice-message` puts the key in the URL query | `skills/*/SKILL.md` | The plugin uses minimal thinking (`thinkingLevel: "minimal"` on 3.x, `thinkingBudget: 0` on 2.x), and sends the key only as a header. |
+| STT model: `gemini-3.5-flash-lite` was as fast as 2.5 Flash (0.77 s median on VoX's 8 real clips) and right on all of them **with a name hint**; without the hint 2.5 Flash heard "Test one" / "Tesla". `gemini-3.8-flash` had a 2 s median and dropped half an utterance | measured by the parent, 2026-12-18 | Default STT `gemini-3.5-flash-lite`; the prompt names the bot from `voice.names`. |
+| TTS: the 3.8 TTS models READ director's notes aloud when they are put in the text (generateContent + the skill's prompt format) | verified by the parent, 2026-12-18 | TTS uses the Interactions API: transcript verbatim in `text`, ONE short style string only in `annotations[0].style`, voice in `generation_config.speech_config`, angle-bracket tags (`<sigh>`, `<short pause>`) and CAPS in the text. |
+| `POST /v1beta/interactions?alt=sse` with `"stream":true` streams SSE events carrying `{type:"audio", data:<base64 s16le 24 kHz mono>}`; first audio at 0.87 s for `gemini-3.8-flash-lite-tts` vs 5.15 s for a whole 3.1-preview call | measured by the parent, 2026-12-18 | PCM is piped into ffmpeg as it arrives. |
+| ffmpeg 7.0.2 on this box holds streamed audio back: with raw PCM fed in real time the first Ogg audio page came out at end of input (3 s); `-analyzeduration 0 -probesize 32` → 2.1 s; plus `-page_duration 20000 -flush_packets 1` → 130 ms | measured on the box, 2026-12-18 | Both are in the ffmpeg arguments; a test asserts < 1 s. |
+| Prices (paid tier, per 1M tokens, Google's pricing page read 2026-12-18): `gemini-3.8-flash-lite-tts` $0.50 text in / $6.00 audio out through 2026-12-31, then $1.00 / $12.00; `gemini-3.5-flash-lite` $0.30 in (audio included) / $2.50 out. Paid tier: "Content not used to improve our products" | ai.google.dev → aistudio.google.com/docs/pricing | §2.9. |
+| Phase 0 under Bun, test app `testclaw`: DAVE ready 185 ms after join; first word intact, STT 0.9 s; a speaker already talking picked up 49 ms after rejoin ready; send gaps p99 22.4 ms under the sync-read load (one 190 ms max); step 4 run with one person only; step 7 result pending at the time of writing | the parent's live run, 2026-12-18 | Voice runs in-process (§2.1). |
 
 ---
 
@@ -149,7 +156,7 @@ receiver.speaking 'start' (userId)          — synchronous handler, no await be
        └─ packets dropped until the DAVE session is ready
             └─ OggOpusWriter (OpusHead, OpusTags, pages, CRC-32; granule += 960 per packet)
                  └─ close: < 0.4 s dropped; cut at 60 s; stream destroyed by a decrypt error → dropped:decrypt
-                      └─ QA utterance record (§2.10) → Gemini 2.5 Flash (thinkingBudget 0, 10 s timeout,
+                      └─ QA utterance record (§2.10) → Gemini 3.5 Flash-Lite (minimal thinking, 10 s timeout,
                          concurrency 3, the prompt names the bot so its name is spelled right)
                            └─ empty / noise / known hallucination → dropped; else name match → §2.4
 ```
@@ -193,9 +200,11 @@ receiver.speaking 'start' (userId)          — synchronous handler, no await be
 
 ### 2.5 Speaking
 
-- **`voice_speak({ text, style?, voice?, interrupt?, to_user_id?, in_reply_to? })`:** Gemini TTS → 24 kHz s16le PCM →
-  ffmpeg → Ogg Opus → `createAudioResource(…, { inputType: StreamType.OggOpus })`. Long text is split at sentence ends,
-  and the first chunk is synthesised first.
+- **`voice_speak({ text, style?, voice?, interrupt?, to_user_id?, in_reply_to? })`:** Interactions API TTS, streamed →
+  24 kHz s16le PCM as it arrives → ffmpeg → Ogg Opus → `createAudioResource(…, { inputType: StreamType.OggOpus })`.
+  `style` is ONE short phrase (≤ 120 chars, refused if longer); moments go in the text as angle-bracket tags, stress as
+  CAPS. Text over 600 characters is split at sentence ends into separate requests, each started when the previous one
+  has finished downloading.
 - **`voice_play({ path | url, volume?, interrupt?, in_reply_to? })`:**
   - **path:** must pass `assertSendable` and lie under an allowlisted media root (`~/claude-discord/<bot>/media/`, the
     session scratch dir). The plugin reads it and **pipes** it to ffmpeg.
@@ -253,7 +262,7 @@ receiver.speaking 'start' (userId)          — synchronous handler, no await be
 | `DISCORD_VOICE_KEY_FILE` | bot env: a single-key 0600 file | none → "not configured" |
 | `DISCORD_VOICE_QA_DIR` | bot env | `~/.local/state/claude-voice/<bot>/` (0700); refused if inside a git work tree |
 | `DISCORD_VOICE_QA_DAYS` / `_QA_AUDIO_DAYS` | bot env | 30 / 7 |
-| `DISCORD_VOICE_STT_MODEL` / `_TTS_MODEL` / `_TTS_VOICE` | bot env | `gemini-2.5-flash` / `gemini-3.1-flash-tts-preview` / the skill's voice |
+| `DISCORD_VOICE_STT_MODEL` / `_TTS_MODEL` / `_TTS_VOICE` / `_TTS_STYLE` | bot env | `gemini-3.5-flash-lite` / `gemini-3.8-flash-lite-tts` / `Leda` / `dry deadpan, a little weary, quick` |
 | `DISCORD_VOICE_DAILY_MINUTES` | bot env | 120 transcribed minutes a day; then listening pauses with a `voice_event` |
 | `voice: { enabled, names, deliver, bargeIn, mirror, announce, context, qa, qaAudio }` | `access.json` entry | off / derived / `addressed` / `answered` / `true` / `false` / `false` / `true` / `false` |
 
@@ -274,10 +283,12 @@ The key is read from its file on each call, sent only as the `x-goog-api-key` he
 
 ### 2.9 Cost and latency
 
-- **Gemini:** STT is ~32 input tokens per audio second, with thinking off. TTS output audio tokens cost far more; Phase 1
-  reads Google's pricing page and writes real numbers here. The daily cap bounds both.
+- **Gemini (prices in §1):** STT at ~32 input tokens per audio second is ~230k tokens for the full 120-minute daily cap,
+  about $0.07/day at $0.30/1M, plus output. TTS audio output is $6.00/1M tokens through 2026 ($12.00 after); at an
+  assumed ~25 audio tokens per second of speech (NOT verified for this model) a minute of speech is ~1,500 tokens, about
+  $0.009. The daily cap bounds STT; TTS is bounded by how much the bot says.
 - **Claude:** each delivery is a turn on the subscription. Addressed-only delivery and the rate cap control it.
-- **Latency:** 0.8 s of silence + ~1 s STT + the Claude turn + ~1-2 s to the first TTS audio.
+- **Latency:** 0.8 s of silence + ~0.8 s STT + the Claude turn + ~1 s to the first TTS audio (streamed).
 
 ### 2.10 QA: everything to a reviewable log
 
@@ -521,3 +532,19 @@ version bump through the standing rollout (edit in `~/projects/vox-plugins`, nev
    - `/voice` registered only with the flag;
    - text confirmation for risky voice requests;
    - someone already talking at join added to Phase 0.
+
+## 12. What changed while building it (2026-12-18)
+
+- **Models.** STT `gemini-3.5-flash-lite` with minimal thinking and a name hint; TTS `gemini-3.8-flash-lite-tts` through
+  the Interactions API, streamed, with a one-phrase style in `annotations` (both measured by the parent; §1). The old
+  director's-notes prompt is gone: the 3.8 models read it aloud.
+- **ffmpeg latency flags** for streamed PCM (§1): without them the stream gained nothing.
+- **`deliver: "off"`** is the speak-only mode (the Phase 1 notice); no listening, no STT.
+- **`context: true`** is parsed but not built (decision 4: off); it logs that it is ignored.
+- **Turn records** come from the presence sequence file the existing hooks write, not from new hooks, so they need
+  `DISCORD_PRESENCE_ACTIVITY` or `_TYPING` = 1; without them `turn_running` is null and "missed" says "cause unknown".
+- **An `inbound` QA record** (time + channel id only, only while in voice) feeds flag 4.
+- **Rejoin "< 10 min old"** is read as "the connection was alive < 10 min ago" (`alive_at`, refreshed every tick).
+- **Voice tools take an optional `guild_id`**, needed only when in voice in more than one server.
+- **The mirror** posts the words without the performance tags.
+

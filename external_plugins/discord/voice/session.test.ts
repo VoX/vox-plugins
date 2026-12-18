@@ -384,6 +384,8 @@ describe('speaking, linking, barge-in', () => {
     expect(r).toContain('queued 1 chunk')
     expect(r).toContain('mirrored')
     expect(x.discord.posts.at(-1)!.text).toBe('🔊 four pm.')
+    // The default style from config goes in annotations; the transcript is sent as written.
+    expect(x.gem.ttsBodies[0].input[0].content[0]).toEqual({ type: 'text', text: 'four pm.', annotations: [{ type: 'speech_metadata', style: 'dry deadpan, a little weary, quick' }] })
     await flush()
     x.lib.player.startPlaying()
     x.lib.player.finishPlaying(1200)
@@ -413,6 +415,15 @@ describe('speaking, linking, barge-in', () => {
     const r = x.kinds('response')[0]!
     expect(r.linked).toBe('inferred')
     expect(r.in_reply_to).toBe(d1)
+  })
+
+  test('tags reach TTS verbatim, the mirror shows the words without them; a paragraph of style is refused', async () => {
+    const x = await joined()
+    await x.rt.callTool('voice_speak', { text: '<sigh> it is FOUR. <short pause> go to bed.', style: 'flat, tired' })
+    expect(x.gem.ttsBodies[0].input[0].content[0].text).toBe('<sigh> it is FOUR. <short pause> go to bed.')
+    expect(x.gem.ttsBodies[0].input[0].content[0].annotations).toEqual([{ type: 'speech_metadata', style: 'flat, tired' }])
+    expect(x.discord.posts.at(-1)!.text).toBe('🔊 it is FOUR. go to bed.')
+    await expect(x.rt.callTool('voice_speak', { text: 'hi', style: 'x'.repeat(200) })).rejects.toThrow('ONE short phrase')
   })
 
   test('TTS failure: the text is posted instead and the error returned', async () => {

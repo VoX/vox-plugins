@@ -16,7 +16,7 @@ import { basename } from 'path'
 import type { Readable } from 'stream'
 import { OggOpusWriter } from './ogg'
 import { matchName, defaultVoiceNames } from './names'
-import { classifyTranscript, synthesize, transcribe, type FetchLike } from './gemini'
+import { classifyTranscript, stripTtsTags, synthesizeStream, transcribe, validateStyle, type FetchLike, type TtsStream } from './gemini'
 import { playArgs, ttsArgs, transcode, clampVolume, type Transcode } from './ffmpeg'
 import { checkPlayPath, fetchPlayUrl } from './media'
 import { chunkForTts, estimateSpeechSeconds, MAX_SPEAK_CHARS } from './text'
@@ -39,6 +39,7 @@ export const LINK_WINDOW_MS = 60_000
 export const JOIN_WAIT_MS = 20_000
 export const JOIN_RETRY_DELAYS = [5_000, 15_000]   // DAVE handshake fails → retry twice (plan §2.8)
 export const TICK_MS = 10_000
+export const TTS_STREAM_CHUNK_CHARS = 600
 
 export type SttJob = {
   id: string
@@ -115,6 +116,8 @@ type PlayItem = {
   label: string
   answering: string | null
   input(): Promise<{ data: Buffer | Readable; args: string[] }>
+  /** Stop work this item has not finished yet (an in-flight TTS stream). */
+  cancel?(): void
   tc?: Transcode
   res?: VResource
   started: boolean
@@ -539,45 +542,65 @@ export class VoiceSession {
     const text = String(a.text ?? '').trim()
     if (!text) throw new Error('text is required')
     if (text.length > MAX_SPEAK_CHARS) throw new Error(`text too long (${text.length} > ${MAX_SPEAK_CHARS}); put long things in text chat`)
-    const chunks = chunkForTts(text)
+    // Fail fast on a style that is really a paragraph of direction: the TTS models read such text aloud.
+    const style = validateStyle(a.style ?? this.ctx.config.ttsStyle)
+    // Streaming makes the first audio fast whatever the length, so chunks only bound one request's size.
+    const chunks = chunkForTts(text, TTS_STREAM_CHUNK_CHARS, TTS_STREAM_CHUNK_CHARS)
     const resp = a.internal ? { responseId: this.ctx.respId(), toUserId: null } : this.noteResponse({ tool: 'voice_speak', text, inReplyTo: a.inReplyTo ?? null })
     const answering = a.internal ? null : a.toUserId ?? resp.toUserId ?? this.lastAddressed
     if (a.interrupt) this.stop('interrupt')
+    // The mirror carries what was SAID: the performance tags are stripped from the chat copy only.
+    const spoken = stripTtsTags(text)
     let mirrored = false
     if (this.policy.settings.mirror && !a.internal) {
-      try { await this.ctx.discord.postText(this.channelId, `🔊 ${text}`); mirrored = true } catch (e) { this.error('mirror', (e as Error).message) }
+      try { await this.ctx.discord.postText(this.channelId, `🔊 ${spoken}`); mirrored = true } catch (e) { this.error('mirror', (e as Error).message) }
     }
     const voice = a.voice?.trim() || this.ctx.config.ttsVoice
-    const synth = (t: string) => synthesize({ fetch: this.ctx.fetch, keyFile: this.ctx.config.keyFile, model: this.ctx.config.ttsModel, voice, text: t, style: a.style })
+    const synth = (t: string) => synthesizeStream({ fetch: this.ctx.fetch, keyFile: this.ctx.config.keyFile, model: this.ctx.config.ttsModel, voice, text: t, style })
     const t0 = this.ctx.now()
-    let first
+    let first: TtsStream
     try {
       first = await synth(chunks[0]!)
     } catch (e) {
       const msg = (e as Error).message
       this.error('tts', msg)
-      if (!mirrored && !a.internal) { try { await this.ctx.discord.postText(this.channelId, text) } catch {} }
+      if (!mirrored && !a.internal) { try { await this.ctx.discord.postText(this.channelId, spoken) } catch {} }
       throw new Error(`TTS failed (${msg}); ${mirrored ? 'the text is already in the channel' : 'posted the text in the channel instead'}`)
     }
     const pb: Playback = {
-      responseId: resp.responseId, tool: a.internal ? 'notice' : 'voice_speak', t0, ttsMs: first.ms, firstAudioAt: null,
-      playedMs: 0, totalMs: pcmMs(first.pcm, first.rate), items: chunks.length, finished: 0, interruptedBy: null, answering, written: false,
+      responseId: resp.responseId, tool: a.internal ? 'notice' : 'voice_speak', t0, ttsMs: first.firstAudioMs, firstAudioAt: null,
+      playedMs: 0, totalMs: 0, items: chunks.length, finished: 0, interruptedBy: null, answering, written: false,
     }
     this.playbacks.set(resp.responseId, pb)
-    // Synthesis of later chunks is chained, one at a time, while the first plays.
-    let prev: Promise<{ pcm: Buffer; rate: number }> = Promise.resolve({ pcm: first.pcm, rate: first.rate })
+    const count = (s: TtsStream) => {
+      s.done.then(d => { pb.totalMs += (d.bytes / 2 / s.rate) * 1000 }, e => this.error('tts', (e as Error).message))
+    }
+    count(first)
+    // Later chunks are requested one at a time, each once the previous one has finished DOWNLOADING (not
+    // playing), and not at all once the answer has been stopped or interrupted.
+    let cancelled = false
+    const streams: TtsStream[] = [first]
+    let prevDone: Promise<unknown> = first.done.catch(() => {})
     chunks.forEach((c, i) => {
-      const ready = i === 0 ? prev : prev.then(() => synth(c)).then(r => { pb.totalMs += pcmMs(r.pcm, r.rate); return r })
-      prev = ready.catch(() => ({ pcm: Buffer.alloc(0), rate: 24000 }))
-      ready.catch(e => this.error('tts', `chunk ${i + 1}/${chunks.length}: ${(e as Error).message}`))
+      let ready: Promise<TtsStream>
+      if (i === 0) ready = Promise.resolve(first)
+      else {
+        ready = prevDone.then(() => {
+          if (cancelled || pb.written) throw new Error('cancelled')
+          return synth(c).then(st => { streams.push(st); count(st); return st })
+        })
+        prevDone = ready.then(st => st.done).catch(() => {})
+        ready.catch(e => { if ((e as Error).message !== 'cancelled') this.error('tts', `chunk ${i + 1}/${chunks.length}: ${(e as Error).message}`) })
+      }
       this.queue.push({
         responseId: resp.responseId, kind: 'tts', label: `tts ${i + 1}/${chunks.length}`, answering, started: false,
-        input: async () => { const r = await ready; return { data: r.pcm, args: ttsArgs(r.rate) } },
+        input: async () => { const st = await ready; return { data: st.pcm, args: ttsArgs(st.rate) } },
+        cancel: () => { cancelled = true; for (const st of streams) st.abort() },
       })
     })
     if (answering) this.followup = { userId: answering, until: Infinity }
     this.pump()
-    return `queued ${chunks.length} chunk${chunks.length === 1 ? '' : 's'}, ~${estimateSpeechSeconds(text)} s${mirrored ? '; mirrored' : ''}`
+    return `queued ${chunks.length} chunk${chunks.length === 1 ? '' : 's'}, ~${estimateSpeechSeconds(spoken)} s, first audio ${first.firstAudioMs} ms${mirrored ? '; mirrored' : ''}`
   }
 
   async play(a: { path?: string; url?: string; volume?: number; interrupt?: boolean; inReplyTo?: string }): Promise<string> {
@@ -676,6 +699,7 @@ export class VoiceSession {
 
   private finishItem(item: PlayItem, interruptedBy: string | null): void {
     try { item.tc?.kill() } catch {}
+    if (interruptedBy) { try { item.cancel?.() } catch {} }
     const pb = this.playbacks.get(item.responseId)
     if (!pb || pb.written) return
     pb.playedMs += item.res ? Math.round(item.res.playbackMs()) : 0
@@ -797,8 +821,4 @@ export class VoiceSession {
 
 function iso(ms: number): string {
   return new Date(ms).toISOString()
-}
-
-function pcmMs(pcm: Buffer, rate: number): number {
-  return (pcm.length / 2 / rate) * 1000
 }

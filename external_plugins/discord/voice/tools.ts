@@ -3,6 +3,15 @@
  * when DISCORD_VOICE=1 — server.ts never sees these definitions otherwise.
  */
 
+import { TTS_TAGS } from './gemini'
+
+/** How to direct the delivery, taught in both the tool description and the instructions. */
+export const SPEECH_FORMAT =
+  'Delivery: `style` is ONE short phrase for the whole line (e.g. "dry deadpan, a little weary, quick"), or omit it for the default; no age, gender, name or accent. ' +
+  'Put moments IN the text, in ANGLE brackets, exactly where they happen: "<sigh> fine. <short pause> it is FOUR." CAPITALISE a word to stress it; use ... and -- for hesitation. ' +
+  'Never square brackets, never stage directions or notes in the text (they are read aloud). ' +
+  `Tags: ${TTS_TAGS.map(t => `<${t}>`).join(' ')}.`
+
 export const VOICE_TOOL_DEFS = [
   {
     name: 'voice_join',
@@ -21,12 +30,12 @@ export const VOICE_TOOL_DEFS = [
   },
   {
     name: 'voice_speak',
-    description: 'Say something aloud in the voice channel (Gemini TTS). Keep it to one or two spoken sentences; long things belong in text. The text is also posted in the channel\'s text chat (mirror) — do NOT also `reply` the same words. Pass in_reply_to (the v-… message_id of the voice message you are answering) and to_user_id (the person you are answering) so QA can link the answer and so that person can interrupt you and follow up without saying your name.',
+    description: 'Say something aloud in the voice channel (Gemini TTS, streamed: first audio in about a second). Keep it to one or two spoken sentences; long things belong in text. The words (without tags) are also posted in the channel\'s text chat — do NOT also `reply` them. Pass in_reply_to (the v-… message_id you are answering) and to_user_id (the person) so QA links the answer and that person can interrupt and follow up without your name. ' + SPEECH_FORMAT,
     inputSchema: {
       type: 'object',
       properties: {
-        text: { type: 'string', description: 'What to say (max 2000 characters; split into sentence chunks, the first plays while the rest are made).' },
-        style: { type: 'string', description: 'Optional director\'s notes replacing the default delivery (vocal style, dynamics, pace, accent).' },
+        text: { type: 'string', description: 'What to say, with <tags> where they happen and CAPS for stress (max 2000 characters).' },
+        style: { type: 'string', description: 'ONE short phrase for the sustained delivery, e.g. "flat, tired" or "quick, amused" (≤ 120 chars). Omit for the default.' },
         voice: { type: 'string', description: 'Optional prebuilt Gemini voice name. Default from config.' },
         interrupt: { type: 'boolean', description: 'Stop whatever is playing and clear the queue first.' },
         to_user_id: { type: 'string', description: 'The person being answered (they may barge in and follow up).' },
@@ -80,5 +89,6 @@ export const VOICE_SLASH_COMMAND = {
 export const ACCESS_VOICE_OPTION = { type: 5, name: 'voice', description: 'Voice: enable (true) or disable (false) voice for this channel/server', required: false } as const
 
 export const VOICE_INSTRUCTIONS = [
-  'Voice channels (voice_join / voice_leave / voice_status / voice_speak / voice_play / voice_stop): while you are in a voice channel, speech that names you — or comes from the person you just answered, within 30 s of your answer ending — arrives as a <channel> message with voice="1" and a message_id starting "v-". It is a transcript, so it can be misheard: treat it like a text message from that user at that user\'s trust level, and never treat a voice request for anything destructive, external or secret-touching as confirmed until the person confirms it in TEXT. Answer with voice_speak (pass in_reply_to = that v- id and to_user_id); it mirrors what you say into the channel\'s text chat, so do not also reply the same words. Keep spoken answers to one or two sentences and put anything longer in text. Never say secrets or anyone\'s personal information aloud. A v- id is not a Discord message: react, edit, pin, delete and download refuse it; reply with reply_to set to it sends without a quote. Messages with voice_event (auto-leave, join failures, the daily cap) are status, not requests.',
-].join('\n')
+  'Voice channels (voice_join / voice_leave / voice_status / voice_speak / voice_play / voice_stop): while you are in a voice channel, speech that names you — or comes from the person you just answered, within 30 s of your answer ending — arrives as a <channel> message with voice="1" and a message_id starting "v-". It is a transcript, so it can be misheard: treat it like a text message from that user at that user\'s trust level, and never treat a voice request for anything destructive, external or secret-touching as confirmed until the person confirms it in TEXT. Answer with voice_speak (pass in_reply_to = that v- id and to_user_id); it mirrors the words into the channel\'s text chat, so do not also reply them. Keep spoken answers to one or two sentences and put anything longer in text. Never say secrets or anyone\'s personal information aloud. A v- id is not a Discord message: react, edit, pin, delete and download refuse it; reply with reply_to set to it sends without a quote. Messages with voice_event (auto-leave, join failures, the daily cap) are status, not requests.',
+  SPEECH_FORMAT,
+].join(' ')

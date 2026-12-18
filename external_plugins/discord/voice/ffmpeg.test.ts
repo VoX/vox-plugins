@@ -34,6 +34,7 @@ describe('ffmpeg arguments', () => {
   test('tts: raw s16le mono at the given rate, from stdin', () => {
     const a = ttsArgs(24000)
     expect(a.slice(a.indexOf('-f'), a.indexOf('-i'))).toEqual(['-f', 's16le', '-ar', '24000', '-ac', '1'])
+    expect(a.slice(a.indexOf('-analyzeduration'), a.indexOf('-analyzeduration') + 4)).toEqual(['-analyzeduration', '0', '-probesize', '32'])
     expect(() => ttsArgs(12.5)).toThrow()
   })
   test('volume is a clamped NUMBER, so it cannot smuggle a filter graph', () => {
@@ -81,6 +82,25 @@ describe('ffmpeg for real (local, no network)', () => {
     const r = spawnSync(FFMPEG, args, { input: sdp, encoding: 'utf8', timeout: 10_000 })
     expect(r.stdout.length).toBe(0)
     expect(r.stderr).toContain("Protocol 'rtp' not on whitelist 'pipe'")
+  })
+
+  test('STREAMED TTS: PCM fed in real time comes out as Ogg audio pages within ~1 s, not at end of input', async () => {
+    const { PassThrough } = await import('stream')
+    const input = new PassThrough()
+    const t = transcode(FFMPEG, ttsArgs(24000), input)
+    const t0 = Date.now()
+    let firstAudioAt = -1
+    t.stdout.on('data', (d: Buffer) => {
+      for (let i = d.indexOf('OggS'); i >= 0 && i + 14 <= d.length; i = d.indexOf('OggS', i + 1)) {
+        if (d.readBigUInt64LE(i + 6) > 0n && firstAudioAt < 0) firstAudioAt = Date.now() - t0
+      }
+    })
+    const chunk = Buffer.alloc(24000 * 2 / 10)   // 100 ms of PCM
+    for (let i = 0; i < 25 && firstAudioAt < 0; i++) { input.write(chunk); await new Promise(r => setTimeout(r, 100)) }
+    input.end()
+    await t.done
+    expect(firstAudioAt).toBeGreaterThan(0)
+    expect(firstAudioAt).toBeLessThan(1000)
   })
 
   test('the -t cap holds on a pipe: a long input is cut at MAX_PLAY_SECONDS', () => {

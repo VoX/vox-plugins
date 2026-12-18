@@ -304,7 +304,7 @@ function tonePcm(seconds: number, rate = 24000, hz = 440): Buffer {
 async function speak(text: string): Promise<{ pcm: Buffer; rate: number; source: 'tts' | 'tone'; error?: string }> {
   if (KEY_FILE) {
     try {
-      const r = await synthesize({ fetch: fetch as unknown as FetchLike, keyFile: KEY_FILE, model: process.env.DISCORD_VOICE_TTS_MODEL ?? 'gemini-3.1-flash-tts-preview', voice: process.env.DISCORD_VOICE_TTS_VOICE ?? 'Leda', text })
+      const r = await synthesize({ fetch: fetch as unknown as FetchLike, keyFile: KEY_FILE, model: process.env.DISCORD_VOICE_TTS_MODEL ?? 'gemini-3.8-flash-lite-tts', voice: process.env.DISCORD_VOICE_TTS_VOICE ?? 'Leda', text, style: process.env.DISCORD_VOICE_TTS_STYLE ?? 'dry deadpan, a little weary, quick' })
       return { pcm: r.pcm, rate: r.rate, source: 'tts' }
     } catch (e) {
       return { pcm: tonePcm(3), rate: 24000, source: 'tone', error: (e as Error).message }
@@ -331,7 +331,7 @@ async function step1(): Promise<boolean> {
 }
 
 async function step2(): Promise<void> {
-  const s = await speak('[sigh] testclaw, phase zero, step two. If you can hear me, react with a check mark in the text channel.')
+  const s = await speak('<sigh> testclaw, phase zero, step two. If you can hear me, react with a check mark in the text channel.')
   const msg = await post(`step 2: playing ${s.source === 'tts' ? 'TTS' : 'a 3 s tone (no Gemini key)'} now — react ✅ if you heard it, ❌ if not`)
   const tc = transcode(FFMPEG, ttsArgs(s.rate), s.pcm)
   const p = await playOgg(tc.stdout, 60_000)
@@ -362,7 +362,7 @@ async function step3(name: string): Promise<void> {
   let transcript: string | null = null, sttMs: number | null = null, sttError: string | null = null
   if (KEY_FILE && u.file) {
     try {
-      const r = await transcribe({ fetch: fetch as unknown as FetchLike, keyFile: KEY_FILE, model: process.env.DISCORD_VOICE_STT_MODEL ?? 'gemini-2.5-flash', audio: readFileSync(u.file), botNames: [name] })
+      const r = await transcribe({ fetch: fetch as unknown as FetchLike, keyFile: KEY_FILE, model: process.env.DISCORD_VOICE_STT_MODEL ?? 'gemini-3.5-flash-lite', audio: readFileSync(u.file), botNames: [name] })
       transcript = r.text; sttMs = r.ms
     } catch (e) { sttError = (e as Error).message }
   }

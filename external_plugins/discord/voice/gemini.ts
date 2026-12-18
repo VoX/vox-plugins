@@ -1,6 +1,14 @@
 /**
  * Gemini speech-to-text and text-to-speech (plan §2.3, §2.5).
  *
+ * STT: generateContent on a Flash-Lite model (default gemini-3.5-flash-lite) with minimal thinking and a
+ * NAME HINT built from the channel's voice.names, so the transcriber spells the bot's name the way the
+ * matcher expects. TTS: the Interactions API (POST /v1beta/interactions?alt=sse, default model
+ * gemini-3.8-flash-lite-tts), STREAMED: raw 24 kHz s16le PCM arrives in SSE events and is piped onward as
+ * it comes, so playback starts before synthesis ends. Delivery is directed by ONE short style string (sent
+ * only as annotations[0].style) plus angle-bracket tags and CAPS inside the transcript itself, which is
+ * sent verbatim. Do NOT put director's notes in the text: the 3.8 TTS models read them aloud.
+ *
  * THE KEY (decision 2): read from its file on EVERY call, sent ONLY as the `x-goog-api-key` header, never
  * put in a URL, never logged, never in an error. The file must be 0600 (no group/other bits). Errors
  * are built from the status and a bounded slice of the response body, and the key is scrubbed from that
@@ -10,14 +18,18 @@
  */
 
 import { readFileSync, statSync } from 'fs'
+import { PassThrough, type Readable } from 'stream'
 
 export type FetchLike = (url: string, init: { method: string; headers: Record<string, string>; body: string; signal?: AbortSignal }) => Promise<{
   ok: boolean
   status: number
   text(): Promise<string>
+  /** The streamed body (SSE). Real fetch always has it; a mock may omit it, and then text() is parsed whole. */
+  body?: ReadableStream<Uint8Array> | null
 }>
 
-const API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models'
+const API_ROOT = 'https://generativelanguage.googleapis.com/v1beta'
+const API_BASE = `${API_ROOT}/models`
 
 export class VoiceKeyError extends Error {}
 
@@ -87,15 +99,21 @@ async function callGemini(opts: {
   }
 }
 
+/**
+ * The transcription prompt, with a NAME HINT from the channel's voice.names. Measured on real clips: without
+ * the hint the model heard "Test one" and "Tesla" for a bot's name; with it, every clip got the name right.
+ */
 export function sttPrompt(botNames: readonly string[]): string {
-  const name = botNames[0] ?? 'the bot'
-  const alts = botNames.slice(1, 4).map(n => `"${n}"`).join(', ')
-  return [
-    'Transcribe this audio exactly as spoken, in the language spoken.',
-    `The speaker may be talking to a voice assistant named "${name}"${alts ? ` (also written ${alts})` : ''}; when that name is said, spell it exactly that way.`,
-    'Return only the transcription, with no labels, quotes or commentary.',
-    'If there is no intelligible speech, return an empty response.',
-  ].join(' ')
+  const names = [...new Set(botNames.map(n => n.trim()).filter(Boolean))].slice(0, 4)
+  const hint = names.length
+    ? ` Speakers may address a voice bot by name: ${names.map(n => `"${n}"`).join(' or ')} (spell it that way).`
+    : ''
+  return `Transcribe this speech verbatim; output only the words.${hint} If there is no speech, output nothing.`
+}
+
+/** Gemini 2.x takes a thinking BUDGET; 3.x takes a thinking LEVEL. Either way: as little as the model allows. */
+export function sttThinkingConfig(model: string): Record<string, unknown> {
+  return /^gemini-2\./.test(model) ? { thinkingBudget: 0 } : { thinkingLevel: 'minimal' }
 }
 
 export async function transcribe(opts: {
@@ -117,13 +135,11 @@ export async function transcribe(opts: {
         { text: sttPrompt(opts.botNames) },
         { inline_data: { mime_type: 'audio/ogg', data: opts.audio.toString('base64') } },
       ] }],
-      // Thinking off (plan §1: the skill sets no budget, and 2.5 Flash thinks by default, which costs
-      // latency on the hot path for no transcription benefit).
-      generationConfig: { thinkingConfig: { thinkingBudget: 0 }, temperature: 0 },
+      generationConfig: { thinkingConfig: sttThinkingConfig(opts.model), temperature: 0 },
     },
   })
   const parts = json?.candidates?.[0]?.content?.parts
-  const text = Array.isArray(parts) ? parts.map((p: any) => (typeof p?.text === 'string' ? p.text : '')).join('').trim() : ''
+  const text = Array.isArray(parts) ? parts.map((p: any) => (typeof p?.text === 'string' && !p?.thought ? p.text : '')).join('').trim() : ''
   return { text, ms: Date.now() - t0 }
 }
 
@@ -144,55 +160,200 @@ export function classifyTranscript(text: string): 'ok' | 'empty' | 'noise' | 'ha
   return 'ok'
 }
 
-export const DEFAULT_DIRECTOR_NOTES = [
-  '- Vocal style: young woman, dry deadpan delivery, slightly weary, but perky',
-  '- Dynamics: steady volume, no shouting, emphasis only on punchlines',
-  '- Pace: confident, rapid with small beats between sentences',
-  '- Accent: standard American, clipped consonants',
-].join('\n')
+// ── TTS (Interactions API, streamed) ───────────────────────────────────────────────────────────────
 
-/** The directed prompt (the voice-message skill's structure). `style` replaces the director's notes. */
-export function ttsPrompt(text: string, style?: string | null): string {
-  return [
-    'AUDIO PROFILE: Single speaker, close mic, quiet room, no music.',
-    '',
-    'THE SCENE: A small dragon bot answers someone in a Discord voice channel.',
-    '',
-    "DIRECTOR'S NOTES:",
-    style?.trim() ? style.trim() : DEFAULT_DIRECTOR_NOTES,
-    '',
-    'TRANSCRIPT:',
-    text,
-  ].join('\n')
+/** Non-verbal and pacing tags the TTS models perform when written <like this> at the moment they happen. */
+export const TTS_TAGS = [
+  'argh', 'breath', 'heavy breath', 'exhales', 'cackle', 'cheer', 'chuckle', 'chuckles', 'cough', 'cry', 'gasp',
+  'giggle', 'groan', 'growl', 'grunt', 'grr', 'hiss', 'laugh', 'laughter', 'moan', 'pant', 'pff', 'phew', 'scream',
+  'shout', 'shriek', 'sigh', 'sighs', 'sneeze', 'snicker', 'snort', 'sob', 'throat-clearing', 'tsk', 'whimper',
+  'whispers', 'whispering', 'yawn', 'short pause', 'long pause',
+] as const
+
+export const DEFAULT_TTS_STYLE = 'dry deadpan, a little weary, quick'
+export const MAX_STYLE_CHARS = 120
+
+const TAG_ALT = TTS_TAGS.map(t => t.replace(/[-]/g, '\\-')).sort((a, b) => b.length - a.length).join('|')
+
+/**
+ * The transcript as sent: verbatim, EXCEPT that a known tag written in square brackets ("[sigh]", the old
+ * format) becomes an angle-bracket tag, because the 3.8 models would otherwise say the word. Angle-bracket
+ * tags, CAPS and punctuation pass through untouched.
+ */
+export function ttsTranscript(text: string): string {
+  return text.replace(new RegExp(`\\[(${TAG_ALT})\\]`, 'gi'), (_m, t: string) => `<${t.toLowerCase()}>`)
 }
 
-/** Returns raw PCM: signed 16-bit little-endian, mono, at `rate` Hz (24 kHz from the current model). */
-export async function synthesize(opts: {
+/** For the text-chat mirror only: what was SAID, without the performance tags. */
+export function stripTtsTags(text: string): string {
+  return text.replace(new RegExp(`[<\\[](${TAG_ALT})[>\\]]`, 'gi'), ' ').replace(/[ \t]{2,}/g, ' ').replace(/ ([,.!?…])/g, '$1').trim()
+}
+
+export function validateStyle(style: string | null | undefined): string {
+  const s = (style ?? '').replace(/\s+/g, ' ').trim()
+  if (s.length > MAX_STYLE_CHARS) {
+    throw new Error(`style must be ONE short phrase (≤ ${MAX_STYLE_CHARS} chars) for the whole delivery, e.g. "${DEFAULT_TTS_STYLE}" — put moments in the text as <sigh>/<short pause> tags and stress as CAPS`)
+  }
+  return s
+}
+
+export const TTS_SAMPLE_RATE = 24000
+
+export function ttsRequestBody(o: { model: string; text: string; style: string; voice: string; stream: boolean }): Record<string, unknown> {
+  const content: Record<string, unknown> = { type: 'text', text: ttsTranscript(o.text) }
+  if (o.style) content.annotations = [{ type: 'speech_metadata', style: o.style }]
+  return {
+    model: o.model,
+    input: [{ type: 'user_input', content: [content] }],
+    response_format: { type: 'audio', mime_type: 'audio/l16', sample_rate: TTS_SAMPLE_RATE },
+    generation_config: { speech_config: [{ voice: o.voice }] },
+    stream: o.stream,
+  }
+}
+
+export function interactionsUrl(stream: boolean): string {
+  return `${API_ROOT}/interactions${stream ? '?alt=sse' : ''}`
+}
+
+/**
+ * Every `{ type: "audio", data: <base64> }` object inside one SSE event, in order. Events that SUMMARISE a
+ * finished interaction (an event_type ending in complete/stop/done) are skipped, so audio already streamed
+ * as deltas is never played twice. (That the summary repeats the audio is an assumption to check live.)
+ */
+export function audioChunksIn(ev: unknown): string[] {
+  const kind = (ev as { event_type?: unknown } | null)?.event_type
+  if (typeof kind === 'string' && /(complete|completed|stop|done)$/i.test(kind)) return []
+  const out: string[] = []
+  const walk = (v: unknown, depth: number): void => {
+    if (depth > 16 || v === null || typeof v !== 'object') return
+    if (Array.isArray(v)) { for (const x of v) walk(x, depth + 1); return }
+    const o = v as Record<string, unknown>
+    if (o.type === 'audio' && typeof o.data === 'string') { out.push(o.data); return }
+    for (const k of Object.keys(o)) walk(o[k], depth + 1)
+  }
+  walk(ev, 0)
+  return out
+}
+
+export type TtsStream = {
+  /** Raw s16le mono PCM at `rate`, written as the SSE events arrive. Pipe it to ffmpeg. */
+  pcm: Readable
+  rate: number
+  /** ms from the request to the first audio bytes. */
+  firstAudioMs: number
+  /** Resolves when synthesis has finished (bytes of PCM); rejects on a mid-stream error. */
+  done: Promise<{ bytes: number; ms: number }>
+  /** Abort the request (stop / barge-in). */
+  abort(): void
+}
+
+/**
+ * Stream TTS. Resolves once the FIRST audio has arrived (so a failure before any audio is this call's
+ * error); the rest keeps flowing into `pcm`. Key: header only, as everywhere.
+ */
+export async function synthesizeStream(opts: {
   fetch: FetchLike
   keyFile: string | null
   model: string
   voice: string
   text: string
   style?: string | null
-  timeoutMs?: number
-}): Promise<{ pcm: Buffer; rate: number; ms: number }> {
+  firstAudioTimeoutMs?: number
+  totalTimeoutMs?: number
+}): Promise<TtsStream> {
+  const key = readGeminiKey(opts.keyFile)
+  const style = validateStyle(opts.style)
   const t0 = Date.now()
-  const json = await callGemini({
-    fetch: opts.fetch,
-    keyFile: opts.keyFile,
-    model: opts.model,
-    timeoutMs: opts.timeoutMs ?? 30_000,
-    body: {
-      contents: [{ parts: [{ text: ttsPrompt(opts.text, opts.style) }] }],
-      generationConfig: {
-        responseModalities: ['AUDIO'],
-        speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: opts.voice } } },
-      },
-    },
+  const ac = new AbortController()
+  const total = setTimeout(() => ac.abort(), opts.totalTimeoutMs ?? 120_000)
+  let firstTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => ac.abort(), opts.firstAudioTimeoutMs ?? 15_000)
+  const fail = (msg: string) => new Error(scrubKey(`gemini ${opts.model}: ${msg}`, key))
+  let res
+  try {
+    res = await opts.fetch(interactionsUrl(true), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'text/event-stream', 'x-goog-api-key': key },
+      body: JSON.stringify(ttsRequestBody({ model: opts.model, text: opts.text, style, voice: opts.voice, stream: true })),
+      signal: ac.signal,
+    })
+  } catch (e) {
+    clearTimeout(total); if (firstTimer) clearTimeout(firstTimer)
+    throw ac.signal.aborted ? fail('timed out waiting for audio') : fail(String((e as Error)?.message ?? e))
+  }
+  if (!res.ok) {
+    clearTimeout(total); if (firstTimer) clearTimeout(firstTimer)
+    throw fail(`HTTP ${res.status}: ${(await res.text().catch(() => '')).slice(0, 300)}`)
+  }
+  const pcm = new PassThrough()
+  // A mid-stream failure is reported through `done`; the stream is destroyed with it so ffmpeg's stdin ends,
+  // but an unconsumed stream (cancelled before playback) must not turn that into an uncaught 'error'.
+  pcm.on('error', () => {})
+  let bytes = 0
+  let resolveFirst!: (ms: number) => void, rejectFirst!: (e: Error) => void
+  const first = new Promise<number>((a, b) => { resolveFirst = a; rejectFirst = b })
+  let gotFirst = false
+  const onEvent = (data: string) => {
+    if (!data || data === '[DONE]') return
+    let ev: unknown
+    try { ev = JSON.parse(data) } catch { return }
+    const err = (ev as { error?: { message?: unknown } } | null)?.error
+    if (err) throw fail(`stream error: ${String(err.message ?? JSON.stringify(err)).slice(0, 300)}`)
+    for (const b64 of audioChunksIn(ev)) {
+      const buf = Buffer.from(b64, 'base64')
+      if (buf.length === 0) continue
+      bytes += buf.length
+      pcm.write(buf)
+      if (!gotFirst) { gotFirst = true; if (firstTimer) { clearTimeout(firstTimer); firstTimer = null } ; resolveFirst(Date.now() - t0) }
+    }
+  }
+  const pump = async (): Promise<{ bytes: number; ms: number }> => {
+    let buffered = ''
+    const flushEvents = (final: boolean) => {
+      const parts = buffered.split(/\r?\n\r?\n/)
+      buffered = final ? '' : parts.pop() ?? ''
+      for (const part of parts) {
+        const data = part.split(/\r?\n/).filter(l => l.startsWith('data:')).map(l => l.slice(5).replace(/^ /, '')).join('\n')
+        onEvent(data)
+      }
+    }
+    if (res.body) {
+      const reader = res.body.getReader()
+      const dec = new TextDecoder()
+      for (;;) {
+        const { value, done } = await reader.read()
+        if (done) break
+        buffered += dec.decode(value, { stream: true })
+        flushEvents(false)
+      }
+      buffered += dec.decode()
+    } else {
+      buffered = await res.text()
+    }
+    flushEvents(true)
+    return { bytes, ms: Date.now() - t0 }
+  }
+  const done = pump().then(r => {
+    clearTimeout(total); if (firstTimer) clearTimeout(firstTimer)
+    if (!gotFirst) throw fail('the response held no audio')
+    pcm.end()
+    return r
+  }, e => {
+    clearTimeout(total); if (firstTimer) clearTimeout(firstTimer)
+    const err = ac.signal.aborted ? fail(gotFirst ? 'aborted' : 'timed out waiting for audio') : (e instanceof Error && e.message.startsWith(`gemini ${opts.model}`) ? e : fail(String((e as Error)?.message ?? e)))
+    pcm.destroy(err)
+    throw err
   })
-  const parts: any[] = json?.candidates?.[0]?.content?.parts ?? []
-  const audio = parts.find(p => p?.inlineData?.data)?.inlineData
-  if (!audio) throw new Error(`gemini ${opts.model}: no audio in the response`)
-  const rate = Number(/rate=(\d+)/.exec(String(audio.mimeType ?? ''))?.[1] ?? 24000) || 24000
-  return { pcm: Buffer.from(String(audio.data), 'base64'), rate, ms: Date.now() - t0 }
+  done.catch(e => rejectFirst(e as Error))
+  const firstAudioMs = await first
+  return { pcm, rate: TTS_SAMPLE_RATE, firstAudioMs, done, abort: () => ac.abort() }
+}
+
+/** Whole-clip TTS (the Phase 0 spike): the stream, collected. */
+export async function synthesize(opts: Parameters<typeof synthesizeStream>[0]): Promise<{ pcm: Buffer; rate: number; ms: number }> {
+  const t0 = Date.now()
+  const s = await synthesizeStream(opts)
+  const parts: Buffer[] = []
+  s.pcm.on('data', (c: Buffer) => parts.push(c))
+  await s.done
+  return { pcm: Buffer.concat(parts), rate: s.rate, ms: Date.now() - t0 }
 }

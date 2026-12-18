@@ -8,6 +8,8 @@ import { VoiceIdAllocator, isVoiceMessageId, voiceIdChannel, voiceIdDecision, ME
 import { chunkForTts, splitSentences } from './text'
 import { QaLog } from './qa'
 import { ADMIN_TOOL_DEFS } from '../admin'
+import { VOICE_TOOL_DEFS, VOICE_INSTRUCTIONS } from './tools'
+import { TTS_TAGS } from './gemini'
 import { setGroupVoice } from '../lib'
 
 let dir = ''
@@ -215,4 +217,19 @@ describe('QA log', () => {
     writeFileSync(q.file, readFileSync(q.file, 'utf8') + '{"kind":"outc', { flag: 'w' })
     expect(q.readAll().map(r => r.id)).toEqual(['x'])
   })
+})
+
+describe('the bot is taught the TTS delivery format', () => {
+  const speak = VOICE_TOOL_DEFS.find(t => t.name === 'voice_speak')!
+  for (const [where, text] of [['voice_speak description', speak.description], ['MCP instructions', VOICE_INSTRUCTIONS]] as const) {
+    test(where, () => {
+      expect(text).toContain('ONE short phrase')
+      expect(text).toContain('ANGLE brackets')
+      expect(text).toContain('CAPITALISE')
+      expect(text).toContain('Never square brackets')
+      expect(text).toContain('stage directions')
+      expect(text).toMatch(/one or two (spoken )?sentences/)
+      for (const t of TTS_TAGS) expect(text).toContain(`<${t}>`)
+    })
+  }
 })

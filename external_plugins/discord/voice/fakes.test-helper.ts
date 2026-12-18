@@ -190,6 +190,7 @@ export type GeminiMock = {
   /** Queue of transcripts returned in order; a function lets a test hold a call open. */
   stt: Array<string | (() => Promise<string>)>
   ttsFail: boolean
+  ttsBodies: any[]
   urls: string[]
   headers: Array<Record<string, string>>
 }
@@ -197,14 +198,19 @@ export type GeminiMock = {
 export function geminiMock(): GeminiMock {
   const pcm = Buffer.alloc(24000 * 2 / 5)  // 200 ms of silence
   const m: GeminiMock = {
-    sttCalls: 0, ttsCalls: 0, stt: [], ttsFail: false, urls: [], headers: [],
+    sttCalls: 0, ttsCalls: 0, stt: [], ttsFail: false, ttsBodies: [], urls: [], headers: [],
     fetch: async (url, init) => {
       m.urls.push(url); m.headers.push(init.headers)
       const body = JSON.parse(init.body)
-      if (body.generationConfig?.responseModalities) {
+      if (url.includes('/interactions')) {
+        // Streamed TTS (Interactions API, SSE): two audio deltas.
         m.ttsCalls++
+        m.ttsBodies.push(body)
         if (m.ttsFail) return { ok: false, status: 500, text: async () => 'tts down' }
-        return { ok: true, status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ inlineData: { mimeType: 'audio/L16;codec=pcm;rate=24000', data: pcm.toString('base64') } }] } }] }) }
+        const half = pcm.length / 2
+        const sse = [pcm.subarray(0, half), pcm.subarray(half)]
+          .map(p => `data: ${JSON.stringify({ event_type: 'content.delta', delta: { type: 'audio', data: p.toString('base64') } })}\n\n`).join('')
+        return { ok: true, status: 200, text: async () => sse }
       }
       m.sttCalls++
       const next = m.stt.shift() ?? ''

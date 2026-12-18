@@ -21,7 +21,10 @@ export function clampVolume(v: unknown): number {
 }
 
 // Shared output: Opus in Ogg at 48 kHz stereo, written to stdout. Discord plays 48 kHz stereo Opus.
-const OUT = ['-c:a', 'libopus', '-b:a', '96k', '-ar', '48000', '-ac', '2', '-f', 'ogg', 'pipe:1']
+// -page_duration 20000 + -flush_packets 1: one 20 ms page per packet, flushed at once. The muxer's default
+// is ~1 s pages, which for STREAMED TTS held the first audio back by seconds (measured on this box's
+// ffmpeg 7.0.2: first audio page at 2.1 s with the default, 130 ms with these, for PCM fed in real time).
+const OUT = ['-c:a', 'libopus', '-b:a', '96k', '-ar', '48000', '-ac', '2', '-page_duration', '20000', '-flush_packets', '1', '-f', 'ogg', 'pipe:1']
 const HEAD = ['-hide_banner', '-loglevel', 'error', '-nostdin']
 
 /** Raw PCM from TTS (s16le mono at `rate`) to Ogg Opus. */
@@ -30,6 +33,9 @@ export function ttsArgs(rate: number, volume = 1): string[] {
   return [
     ...HEAD,
     '-protocol_whitelist', 'pipe',
+    // The format is given, so skip stream analysis: by default it reads up to 5 s of input before encoding
+    // anything, which for streamed TTS means waiting for the whole answer.
+    '-analyzeduration', '0', '-probesize', '32',
     '-f', 's16le', '-ar', String(rate), '-ac', '1',
     '-i', 'pipe:0',
     '-af', `volume=${clampVolume(volume).toFixed(2)}`,
