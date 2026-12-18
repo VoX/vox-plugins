@@ -172,6 +172,8 @@ export class FakeDiscord implements DiscordSide {
   names = { username: 'tinyclaw', displayName: null as string | null, guildName: null as string | null }
   botNames() { return this.names }
   async voiceChannel(id: string) { return id === VC ? { id, guildId: GUILD, name: 'General', kind: this.kind, adapterCreator: {}, missingPerms: this.missingPerms } : null }
+  audio: Record<string, 'muted' | 'deafened'> = {}
+  audioState(_g: string, u: string) { return this.audio[u] ?? null }
   presentUserIds() { return [BOT, ...this.present] }
   async isBot(u: string) { return this.bots.get(u) ?? false }
   isBotCached(u: string) { return this.bots.get(u) }

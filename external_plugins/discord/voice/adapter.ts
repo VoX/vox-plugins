@@ -153,6 +153,11 @@ export function makeDiscordSide(client: Client, hooks: ServerHooks): DiscordSide
     },
     // From guild.voiceStates, NOT channel.members: the latter skips voice states with no cached member
     // (plan §1), which would make an uncached human invisible to the "alone" check.
+    audioState(guildId, userId) {
+      const vs = client.guilds.cache.get(guildId)?.voiceStates.cache.get(userId)
+      // `deaf` and `mute` cover both the person's own switch and a moderator's.
+      return vs?.deaf ? 'deafened' : vs?.mute ? 'muted' : null
+    },
     presentUserIds(guildId, channelId) {
       const g = client.guilds.cache.get(guildId)
       if (!g) return []

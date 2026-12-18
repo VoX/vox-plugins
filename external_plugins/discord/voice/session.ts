@@ -40,6 +40,14 @@ export const MIN_UTTERANCE_MS = 400
 export const MAX_UTTERANCE_PACKETS = 3000          // 60 s of 20 ms frames
 export const BARGE_IN_PACKETS = 20                 // 0.4 s of continuous speech
 export const BARGE_RESUME_MS = 1500
+/** A leave is reported after this long, so a reconnecting client is not "left" and "joined". */
+export const LEAVE_HOLD_MS = 5_000
+/** Per person: this many join/leave reports in the window go out at once, then one per PRESENCE_GAP_MS. */
+export const PRESENCE_BURST = 4
+export const PRESENCE_WINDOW_MS = 10 * 60_000
+export const PRESENCE_GAP_MS = 60_000
+/** Being talked over is worth mentioning with what they say next, not minutes later. */
+export const CUT_OFF_TTL_MS = 60_000
 export const NOTICE_TTL_MS = 24 * 3_600_000
 /** Notices are re-posted this long before they would lapse, so a long session never silently stops listening. */
 export const NOTICE_REFRESH_MS = 30 * 60_000
@@ -107,7 +115,7 @@ export type SessionCtx = {
   scratchDir: string
   /** Delivery health: quota alarm, logged out, and what the turn observer knows. */
   deliveryHealth(): Record<string, unknown>
-  voiceEvent(channelId: string, kind: string, text: string): void
+  voiceEvent(channelId: string, kind: string, text: string, who?: { userId: string; user: string; present: number }): void
   onEnded(s: VoiceSession, reason: string): void
   persist(): void
   pluginVersion: string
@@ -144,6 +152,9 @@ type OpenUtt = {
 
 type UnsubReason = 'optout' | 'cap' | 'user_cap' | 'excluded' | 'no_notice'
 type Unsub = { userId: string; startedAt: number; reason: UnsubReason; timer: unknown }
+
+/** told: what the assistant was last told; here: where they are; at: when it was told. */
+type Presence = { told: boolean; here: boolean; timer: unknown; at: number[] }
 
 type Delivered = { id: string; userId: string; utteranceEnd: number; at: number; answered: boolean }
 
@@ -216,6 +227,8 @@ export class VoiceSession {
   private inflight = new Map<string, Array<{ start: number; end: number }>>()
   private planner: DeliveryPlanner
   private deliveries: Delivered[] = []
+  private presence = new Map<string, Presence>()
+  private cutOff = new Map<string, { at: number; heard: string }>()
   /** Follow-up windows per person being answered: until when (Infinity while their answer plays). */
   private followups = new Map<string, number>()
   private lastAddressed: { userId: string; at: number } | null = null
@@ -442,7 +455,7 @@ export class VoiceSession {
     // Anyone who arrived while the notice was being posted gets their own notice now.
     for (const u of this.pendingJoiners) void this.onUserJoined(u).catch(e => this.error('notice', String((e as Error).message)))
     this.pendingJoiners.clear()
-    const names = humans.map(u => this.ctx.discord.username(u))
+    const names = humans.map(u => this.labelled(u))
     const why = noNames ? '\nNOT listening: none of the bot\'s names works as a spoken name (each needs ≥ 4 letters and must not be a common word) — set voice.names in access.json' : ''
     return `joined <#${this.channelId}>; notice posted; listening: ${this.listenMode}; present: ${names.length ? names.join(', ') : '(nobody else)'}${why}`
   }
@@ -818,6 +831,12 @@ export class VoiceSession {
       // Only where everything is delivered: was this said to the bot, and how many people could it have been to?
       ...(this.consent.all ? { addressed: g.addressedBy === 'none' ? 'no' : g.addressedBy, people_present: String(this.humansPresent().length) } : {}),
     }
+    // They talked over an answer: say how much of it they had heard, once.
+    const cut = this.cutOff.get(g.userId)
+    if (cut) {
+      this.cutOff.delete(g.userId)
+      if (this.ctx.now() - cut.at < CUT_OFF_TTL_MS) meta.cut_you_off = cut.heard
+    }
     // Written BEFORE the send: if delivery hangs or the process dies, the record of the attempt survives.
     this.qa('delivery', {
       delivery_id: msgId, user_id: g.userId, utterance_ids: g.fragments.map(f => f.id), addressed_by: g.addressedBy,
@@ -956,8 +975,13 @@ export class VoiceSession {
     this.pump()
     const ahead = this.queue.filter(q => q.responseId !== resp.responseId).length + (this.current && this.current.responseId !== resp.responseId ? 1 : 0)
     const mirrored = await mirrorP
+    // Everyone it could be for has their headphones off: say so, so the answer can go in text instead.
+    const deaf = (answering ? [answering] : this.humansPresent()).filter(u => this.ctx.discord.audioState(this.guildId, u) === 'deafened')
+    const unheard = deaf.length > 0 && (answering !== null || deaf.length === this.humansPresent().length)
+      ? `; NOT HEARD by ${deaf.map(u => this.ctx.discord.username(u)).join(', ')}: deafened` : ''
     return `queued ${chunks.length} chunk${chunks.length === 1 ? '' : 's'}, ~${estimateSpeechSeconds(spoken)} s, first audio ${first.firstAudioMs} ms` +
-      `${ahead ? `; ${ahead} item${ahead === 1 ? '' : 's'} ahead of it (interrupt: true to cut in)` : ''}${mirrored ? '; mirrored' : ''}`
+      `${ahead ? `; ${ahead} item${ahead === 1 ? '' : 's'} ahead of it (interrupt: true to cut in)` : ''}${mirrored ? '; mirrored' : ''}` +
+      unheard
   }
 
   async play(a: { path?: string; url?: string; volume?: number; interrupt?: boolean; inReplyTo?: string; toUserId?: string }): Promise<string> {
@@ -1158,6 +1182,11 @@ export class VoiceSession {
     if (pb.tool === 'voice_speak' && pb.answering && pb.firstAudioAt !== null && this.followups.get(pb.answering) === Infinity) {
       this.followups.set(pb.answering, now + FOLLOWUP_MS)
     }
+    if (pb.tool === 'voice_speak' && pb.answering && pb.interruptedBy === pb.answering) {
+      const s = (ms: number) => (ms / 1000).toFixed(1)
+      const of = Math.max(pb.expectedMs ?? 0, pb.totalMs, pb.playedMs)
+      this.cutOff.set(pb.answering, { at: now, heard: pb.playedMs > 0 ? `heard ${s(pb.playedMs)} s of your last answer (about ${s(of)} s)` : 'heard none of your last answer' })
+    }
     const sp = this.spoken.find(x => x.responseId === pb.responseId)
     if (sp) sp.to = now
     this.spoken = this.spoken.filter(x => x.to === null || now - x.to < 120_000)
@@ -1208,6 +1237,12 @@ export class VoiceSession {
     if (this.capNotified) return
     this.capNotified = true
     this.ctx.voiceEvent(this.channelId, 'daily_cap', `daily transcription cap reached (${this.ctx.config.dailyMinutes} min); listening is paused until 00:00 UTC`)
+  }
+
+  /** "alice", or "alice (muted)" / "alice (deafened)". */
+  labelled(userId: string): string {
+    const a = this.ctx.discord.audioState(this.guildId, userId)
+    return this.ctx.discord.username(userId) + (a ? ` (${a})` : '')
   }
 
   humansPresent(): string[] {
@@ -1327,6 +1362,40 @@ export class VoiceSession {
     }
   }
 
+  /**
+   * Someone came into or went out of our channel: tell the assistant. A leave is held for LEAVE_HOLD_MS, so a client
+   * that drops and reconnects is not news, and someone bouncing in and out is reported at most once a minute after
+   * their first few — always ending on where they really are.
+   */
+  onPresence(userId: string, here: boolean): void {
+    if (this.left || !this.ctx.config.joinEvents || userId === this.ctx.discord.botUserId()) return
+    const p = this.presence.get(userId) ?? { told: !here, here, timer: null, at: [] }
+    this.presence.set(userId, p)
+    p.here = here
+    if (p.timer !== null) { this.ctx.clearTimer(p.timer); p.timer = null }
+    if (p.told === here) return
+    const now = this.ctx.now()
+    p.at = p.at.filter(t => now - t < PRESENCE_WINDOW_MS)
+    const gap = p.at.length >= PRESENCE_BURST ? Math.max(0, p.at[p.at.length - 1]! + PRESENCE_GAP_MS - now) : 0
+    const wait = Math.max(here ? 0 : LEAVE_HOLD_MS, gap)
+    if (wait === 0) void this.tellPresence(userId, p)
+    else p.timer = this.ctx.setTimer(() => { p.timer = null; void this.tellPresence(userId, p) }, wait)
+  }
+
+  private async tellPresence(userId: string, p: Presence): Promise<void> {
+    const here = p.here
+    p.told = here
+    p.at.push(this.ctx.now())
+    // Bots come and go without comment; a lookup that fails counts as a bot, as everywhere else.
+    if (await this.ctx.discord.isBot(userId).catch(() => true)) return
+    if (this.left || this.ctx.discord.dunk(this.channelId)) return
+    const user = this.ctx.discord.username(userId)
+    const humans = this.humansPresent()
+    const now = humans.length ? humans.map(u => this.labelled(u)).join(', ') : 'nobody else'
+    this.ctx.voiceEvent(this.channelId, here ? 'user_joined' : 'user_left',
+      `${user} ${here ? 'joined' : 'left'} <#${this.channelId}>; here now: ${now}`, { userId, user, present: humans.length })
+  }
+
   /** A user joined our channel: post their one-line notice; they are not subscribed until it has posted. */
   async onUserJoined(userId: string): Promise<void> {
     if (this.left || userId === this.ctx.discord.botUserId()) return
@@ -1347,6 +1416,7 @@ export class VoiceSession {
     // Everything still open or held is dropped, never delivered: the session is gone.
     for (const u of [...this.open.values()]) { try { u.stream.destroy() } catch {} ; this.closeUtterance(u) }
     for (const userId of [...this.unsub.keys()]) this.closeUnsubscribed(userId)
+    for (const p of this.presence.values()) if (p.timer !== null) { this.ctx.clearTimer(p.timer); p.timer = null }
     this.planner.dropAll('dropped:left')
     this.stop('leave')
     try { this.conn?.destroy() } catch {}

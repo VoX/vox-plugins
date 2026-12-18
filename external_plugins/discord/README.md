@@ -152,6 +152,13 @@ or when listening is turned off, is dropped, not delivered. `dmPolicy: "disabled
 The bot leaves after 2 minutes alone and 30 minutes idle (`DISCORD_VOICE_ALONE_MINUTES` / `_IDLE_MINUTES`, 0 = stay), when voice access is removed, when its connection is stuck
 for a minute, or when someone moves it to another channel, and tells the assistant.
 
+**Who is here.** The assistant is told when a person joins or leaves the channel it is in (`voice_event`
+`user_joined` / `user_left`, with who is there now). A leave is reported after 5 s, so a reconnect is not news;
+someone bouncing in and out is reported at most once a minute after their first four. Bots and dunked channels are
+not reported, and the QA log records only that an event happened. `DISCORD_VOICE_JOIN_EVENTS=0` turns it off.
+People are listed with `(muted)` or `(deafened)`, `voice_speak` says when the person it answers is deafened, and a
+message from someone who talked over the last answer carries `cut_you_off` with how much of it they had heard.
+
 **`/voice`** (registered only with `DISCORD_VOICE=1`; anyone, about themselves): `optout` (stops capture at once,
 including mid-sentence and anything already transcribed but not yet delivered), `optin`, `forget` (deletes your QA
 records and audio now, removes your id from other records and from the cap bookkeeping, and — if anything of yours
@@ -185,6 +192,7 @@ but the owner behind a salted hash.
 | `DISCORD_VOICE_SILENCE_MS` | 1500: the silence that ends an utterance |
 | `DISCORD_VOICE_MERGE_MS` | 2500: utterances from one speaker closer than this arrive as one message |
 | `DISCORD_VOICE_ALONE_MINUTES` / `DISCORD_VOICE_IDLE_MINUTES` | 2 / 30: leave after this long alone, or without anyone speaking. 0 = never |
+| `DISCORD_VOICE_JOIN_EVENTS` | `1`; `0` = do not tell the assistant who joins and leaves |
 | `DISCORD_VOICE_DAILY_MINUTES` | 120 transcribed minutes per UTC day, then listening pauses |
 | `DISCORD_VOICE_FFMPEG` | `ffmpeg` on `PATH` |
 | `DISCORD_VOICE_MEDIA_ROOTS` | extra `:`-separated roots for `voice_play` paths (default: `<bot dir>/media` only); `DISCORD_VOICE_MEDIA_ROOTS_ONLY=1` drops the default |
@@ -384,6 +392,11 @@ portal; if Discord refuses, the error says so and a prefix `query` works
 without it.
 
 ## Changelog
+
+### 0.9.3 (2026-12-18): who joins and leaves
+
+- The assistant is told when someone joins or leaves the voice channel it is in (`user_joined` / `user_left`).
+- It sees who is muted or deafened, and how much of an answer someone heard before talking over it (`cut_you_off`).
 
 ### 0.9.2 (2026-12-18): silence is not speech
 

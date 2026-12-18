@@ -89,6 +89,8 @@ export interface DiscordSide {
   voiceChannel(channelId: string): Promise<VoiceChannelInfo | null>
   /** User ids with a voice state in that channel (from guild.voiceStates, not the member cache). */
   presentUserIds(guildId: string, channelId: string): string[]
+  /** Their mic and headphones right now, by themselves or by a moderator: "muted", "deafened" (hears nothing), or null. */
+  audioState(guildId: string, userId: string): 'muted' | 'deafened' | null
   /** Bot-ness, from cache or users.fetch. undefined = not known yet (cacheOnly). */
   isBot(userId: string): Promise<boolean>
   isBotCached(userId: string): boolean | undefined

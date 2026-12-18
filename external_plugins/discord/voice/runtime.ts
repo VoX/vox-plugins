@@ -276,7 +276,7 @@ export class VoiceRuntime {
       noticeShown: this.noticeShown,
       scratchDir: join(this.stateDirPath, 'tmp'),
       deliveryHealth: () => ({ ...this.deps.discord.health(), ...(this.turns?.health() ?? { turn_running: null, last_stop_at: null }) }),
-      voiceEvent: (ch, kind, text) => this.voiceEvent(ch, kind, text),
+      voiceEvent: (ch, kind, text, who) => this.voiceEvent(ch, kind, text, who),
       onEnded: (s, reason) => this.onEnded(s, reason),
       persist: () => this.persist(),
       pluginVersion: this.deps.pluginVersion,
@@ -405,7 +405,7 @@ export class VoiceRuntime {
     if (this.sessions.size === 0) lines.push('not in any voice channel')
     for (const s of this.sessions.values()) {
       const q = s.queueInfo()
-      const present = s.humansPresent().map(u => this.deps.discord.username(u))
+      const present = s.humansPresent().map(u => s.labelled(u))
       lines.push(
         `<#${s.channelId}> (guild ${s.guildId}) — joined ${Math.round((this.now() - s.joinedAt) / 60_000)} min ago; listening: ${s.listening ? s.listenMode : 'off'}`,
         `  present: ${present.length ? present.join(', ') : '(nobody)'}`,
@@ -421,9 +421,14 @@ export class VoiceRuntime {
 
   // ── events, ending, persistence ───────────────────────────────────────────────────────────────────
 
-  voiceEvent(channelId: string, kind: string, text: string): void {
-    const meta = { chat_id: channelId, message_id: this.ids.next(channelId), user: 'voice', user_id: '', ts: new Date(this.now()).toISOString(), voice: '1', voice_event: kind }
-    this.qa.write('session', { channel: channelId, reason: `event:${kind}`, text })
+  /**
+   * `who`: the event is about a person (joined, left). They go in event_user*, never in user/user_id: nobody SAID
+   * anything, so it must not look like a message from them. And the QA log gets the kind only, not the name.
+   */
+  voiceEvent(channelId: string, kind: string, text: string, who?: { userId: string; user: string; present: number }): void {
+    const meta: Record<string, string> = { chat_id: channelId, message_id: this.ids.next(channelId), user: 'voice', user_id: '', ts: new Date(this.now()).toISOString(), voice: '1', voice_event: kind,
+      ...(who ? { event_user: who.user, event_user_id: who.userId, people_present: String(who.present) } : {}) }
+    this.qa.write('session', { channel: channelId, reason: `event:${kind}`, ...(who ? {} : { text }) })
     void this.deps.discord.notify(`[voice event: ${kind}] ${text}`, meta).catch(e => this.deps.log(`voice event notify: ${e}`))
   }
 
@@ -559,6 +564,10 @@ export class VoiceRuntime {
         if (s.channelId === fromChannel && toChannel !== null && !s.left) await s.leave('moved')
       }
       return
+    }
+    for (const s of this.sessions.values()) {
+      if (s.channelId === toChannel) s.onPresence(userId, true)
+      else if (s.channelId === fromChannel) s.onPresence(userId, false)
     }
     for (const s of this.sessions.values()) if (s.channelId === toChannel) await s.onUserJoined(userId)
   }

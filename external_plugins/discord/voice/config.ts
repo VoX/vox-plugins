@@ -40,6 +40,8 @@ export type VoiceConfig = {
   /** Minutes alone, and minutes without anyone speaking, before the bot leaves on its own. 0 = stay. */
   aloneMinutes: number
   idleMinutes: number
+  /** Tell the assistant when someone joins or leaves the voice channel it is in. */
+  joinEvents: boolean
   ffmpegPath: string
   /** Roots voice_play may read files from. Each is realpath'd at check time. */
   mediaRoots: string[]
@@ -97,6 +99,7 @@ export function loadVoiceConfig(env: Record<string, string | undefined>, ctx: Co
     mergeMs: Math.max(silenceMs, num(env.DISCORD_VOICE_MERGE_MS, 2500, 300, 10_000)),
     aloneMinutes: num(env.DISCORD_VOICE_ALONE_MINUTES, 2, 0, 24 * 60),
     idleMinutes: num(env.DISCORD_VOICE_IDLE_MINUTES, 30, 0, 24 * 60),
+    joinEvents: env.DISCORD_VOICE_JOIN_EVENTS !== '0',
     ffmpegPath: env.DISCORD_VOICE_FFMPEG?.trim() || 'ffmpeg',
     mediaRoots: env.DISCORD_VOICE_MEDIA_ROOTS_ONLY === '1' ? extraRoots : [...defaultRoots, ...extraRoots],
     digest: env.DISCORD_VOICE_DIGEST === '1',
