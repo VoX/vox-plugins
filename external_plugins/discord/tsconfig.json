@@ -16,6 +16,6 @@
     "noFallthroughCasesInSwitch": true,
     "forceConsistentCasingInFileNames": true
   },
-  "include": ["*.ts"],
+  "include": ["*.ts", "voice/**/*.ts", "tools/*.ts"],
   "exclude": ["node_modules"]
 }

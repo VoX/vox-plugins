@@ -1,0 +1,120 @@
+/**
+ * Voice configuration from the bot's environment (plan §2.7). Nothing here is read unless DISCORD_VOICE=1.
+ *
+ * Secrets: the Gemini key is NOT in this object. Only the PATH of a key file is; gemini.ts reads the key
+ * from it at the point of use (decision 2).
+ */
+
+import { existsSync, mkdirSync, chmodSync, realpathSync, statSync } from 'fs'
+import { homedir, tmpdir } from 'os'
+import { dirname, isAbsolute, join, resolve } from 'path'
+
+export type VoiceConfig = {
+  /** DISCORD_VOICE=1. With it off nothing else in voice/ is imported (server.ts gates the dynamic import). */
+  enabled: boolean
+  /** Path of a 0600 file holding GEMINI_API_KEY. null = "not configured" (STT/TTS refuse with that message). */
+  keyFile: string | null
+  qaDir: string
+  qaDays: number
+  qaAudioDays: number
+  sttModel: string
+  ttsModel: string
+  ttsVoice: string
+  /** Transcribed minutes per UTC day before listening pauses (decision 7: 120). */
+  dailyMinutes: number
+  ffmpegPath: string
+  /** Roots voice_play may read files from. Each is realpath'd at check time. */
+  mediaRoots: string[]
+  /** Daily counts-only digest to the owner (decision 10), and for how many days after it first runs. */
+  digest: boolean
+  digestDays: number
+}
+
+const num = (v: string | undefined, d: number, min: number, max: number): number => {
+  const n = v === undefined || v.trim() === '' ? NaN : Number(v)
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : d
+}
+
+const safeName = (s: string) => s.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64) || 'default'
+
+export type ConfigContext = {
+  /** CLAUDE_CONFIG_DIR (or ~/.claude): the bot's own media dir sits beside it, at <bot dir>/media. */
+  claudeHome: string
+  /** BOT_SESSION_NAME, used for the default QA dir name. */
+  botName?: string | null
+  home?: string
+  uid?: number
+}
+
+export function loadVoiceConfig(env: Record<string, string | undefined>, ctx: ConfigContext): VoiceConfig {
+  const home = ctx.home ?? homedir()
+  const bot = safeName(ctx.botName ?? env.BOT_SESSION_NAME ?? 'default')
+  const uid = ctx.uid ?? (typeof process.getuid === 'function' ? process.getuid() : 0)
+  const qaDir = env.DISCORD_VOICE_QA_DIR?.trim() || join(home, '.local', 'state', 'claude-voice', bot)
+  // Default roots: the bot's own media dir (~/claude-discord/<bot>/media when CLAUDE_CONFIG_DIR is
+  // ~/claude-discord/<bot>/.claude) and this uid's Claude scratch tree under the system temp dir.
+  const defaultRoots = [join(dirname(ctx.claudeHome), 'media'), join(tmpdir(), `claude-${uid}`)]
+  const extraRoots = (env.DISCORD_VOICE_MEDIA_ROOTS ?? '').split(':').map(s => s.trim()).filter(s => s && isAbsolute(s))
+  return {
+    enabled: env.DISCORD_VOICE === '1',
+    keyFile: env.DISCORD_VOICE_KEY_FILE?.trim() || null,
+    qaDir,
+    qaDays: num(env.DISCORD_VOICE_QA_DAYS, 30, 1, 365),
+    qaAudioDays: num(env.DISCORD_VOICE_QA_AUDIO_DAYS, 7, 1, 30),
+    sttModel: env.DISCORD_VOICE_STT_MODEL?.trim() || 'gemini-2.5-flash',
+    ttsModel: env.DISCORD_VOICE_TTS_MODEL?.trim() || 'gemini-3.1-flash-tts-preview',
+    ttsVoice: env.DISCORD_VOICE_TTS_VOICE?.trim() || 'Leda',
+    dailyMinutes: num(env.DISCORD_VOICE_DAILY_MINUTES, 120, 0, 24 * 60),
+    ffmpegPath: env.DISCORD_VOICE_FFMPEG?.trim() || 'ffmpeg',
+    mediaRoots: env.DISCORD_VOICE_MEDIA_ROOTS_ONLY === '1' ? extraRoots : [...defaultRoots, ...extraRoots],
+    digest: env.DISCORD_VOICE_DIGEST === '1',
+    digestDays: num(env.DISCORD_VOICE_DIGEST_DAYS, 14, 1, 365),
+  }
+}
+
+/**
+ * The nearest ancestor of `p` that exists, realpath'd. A QA dir that does not exist yet is judged by
+ * where it WILL be created, which is under this ancestor.
+ */
+function nearestExistingReal(p: string): string {
+  let cur = resolve(p)
+  for (;;) {
+    if (existsSync(cur)) return realpathSync(cur)
+    const up = dirname(cur)
+    if (up === cur) return cur
+    cur = up
+  }
+}
+
+/**
+ * The git work tree containing `p`, or null. Walks up looking for a `.git` entry (a directory in a normal
+ * checkout, a file in a linked worktree or submodule). Symlinks are resolved first, so a symlink from
+ * outside into a repo is still caught.
+ */
+export function gitWorkTreeOf(p: string): string | null {
+  let cur = nearestExistingReal(p)
+  for (;;) {
+    if (existsSync(join(cur, '.git'))) return cur
+    const up = dirname(cur)
+    if (up === cur) return null
+    cur = up
+  }
+}
+
+/**
+ * Create (or tighten) the QA dir: 0700, and REFUSED inside any git work tree (plan §1: the bot's state dir
+ * is in a work tree pushed to a backup repo, so a QA log there would be published). Throws with the reason.
+ */
+export function ensureQaDir(dir: string): string {
+  if (!isAbsolute(dir)) throw new Error(`voice QA dir must be absolute, got ${JSON.stringify(dir)}`)
+  const repo = gitWorkTreeOf(dir)
+  if (repo) throw new Error(`voice QA dir ${dir} is inside the git work tree ${repo} — refusing (it would be committed). Set DISCORD_VOICE_QA_DIR outside any repo.`)
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  chmodSync(dir, 0o700)
+  // Check again on the realpath now that it exists: a symlinked QA dir pointing into a repo is the same leak.
+  const real = realpathSync(dir)
+  const repo2 = gitWorkTreeOf(real)
+  if (repo2) throw new Error(`voice QA dir ${dir} resolves to ${real}, inside the git work tree ${repo2} — refusing.`)
+  if ((statSync(real).mode & 0o077) !== 0) chmodSync(real, 0o700)
+  return real
+}
