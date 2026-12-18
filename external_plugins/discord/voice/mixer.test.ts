@@ -138,6 +138,29 @@ describe('mixer', () => {
     m.speech.onError(e => ev.push(e.message)); m.speech.play(src(1, 5)); await flush()
     expect([ev, m.speech.status()]).toEqual([['no Opus encoder'], 'idle'])
   })
+  test('the volume of what is playing changes within one packet, sliding, and only on its own track', async () => {
+    const { m, out, events } = make()
+    const r = m.sounds.play(src(1000, 40), { volume: 0.4, speed: 1 }); m.speech.play(src(300, 40)); await flush()
+    expect(await out.take(3)).toEqual([700, 700, 700])
+    m.sounds.adjust({ volume: 0.1, speed: 1 })
+    const ps: Buffer[] = []
+    for (let i = 0; i < 4; i++) { ps.push(out.streams[0]!.read() as Buffer); await flush() }
+    const v = Buffer.concat(ps), s = Array.from({ length: v.length / 4 }, (_, i) => v.readInt16LE(i * 4))
+    expect([s[0], s.at(-1)]).toEqual([700, 400])
+    for (let i = 1; i < s.length; i++) expect(s[i - 1]! - s[i]!).toBeOneOf([0, 1])
+    expect(out.streams.length).toBe(1)
+    expect(events.sort()).toEqual(['sounds playing', 'speech playing'])
+    expect(r.playbackMs()).toBeGreaterThan(100)                        // not restarted
+  })
+  test('speed 2 takes half as many packets; a change before the first one counts too', async () => {
+    const { m, out } = make()
+    const s = src(1000, 40, false); m.sounds.play(s, { volume: 1, speed: 1 }); m.sounds.adjust({ volume: 0.5, speed: 2 }); s.end(); await flush()
+    const got = (await out.take(60)).filter(v => v !== null)
+    expect(got.length).toBe(20)
+    expect(got[5]).toBe(500)
+    m.sounds.adjust({ volume: 1, speed: 1 })                            // nothing playing: nothing happens
+    expect(m.sounds.status()).toBe('idle')
+  })
   test('while nobody takes the packets the track says so, and nothing is lost', async () => {
     const { m, out } = make()
     m.sounds.play(src(4, 5)); await flush(); await out.take(1)

@@ -25,7 +25,7 @@ import type { Readable } from 'stream'
 import { OggOpusWriter } from './ogg'
 import { matchName, defaultVoiceNames, validVoiceName, normalizeSpeech } from './names'
 import { classifyTranscript, stripTtsTags, synthesizeStream, transcribe, validateStyle, TtsAborted, type FetchLike, type TtsStream } from './gemini'
-import { playArgs, ttsArgs, transcode, clampVolume, type Transcode, type FdInput } from './ffmpeg'
+import { playArgs, ttsArgs, transcode, clampSpeed, clampVolume, type Transcode, type FdInput } from './ffmpeg'
 import { checkPlayPath, checkPlayUrl, PLAY_DOWNLOAD_DEADLINE_MS } from './media'
 import { chunkForTts, estimateSpeechSeconds, MAX_SPEAK_CHARS } from './text'
 import { DeliveryPlanner, FOLLOWUP_MS, type DeliveryGroup, type Fragment } from './planner'
@@ -33,7 +33,7 @@ import { resolveVoicePolicy, voiceSpeakerAllowed, type VoicePolicy } from './acc
 import type { VoiceConfig } from './config'
 import type { QaKind, QaLog } from './qa'
 import type { VoiceIdAllocator } from './ids'
-import type { DiscordSide, VConn, VMixer, VoiceLib, VPlayer, VReceiveStream, VResource } from './types'
+import type { DiscordSide, Mix, VConn, VMixer, VoiceLib, VPlayer, VReceiveStream, VResource } from './types'
 import { MIN_VOICED_MS, PREROLL_PACKETS, TAIL_PACKETS, VoiceGate, pcmDb, type PacketDecoder } from './vad'
 
 export const MIN_UTTERANCE_MS = 400
@@ -186,6 +186,8 @@ type PlayItem = {
   cancel?(): void
   /** TTS: true while this item's stream is still downloading (not yet resolved or failed). */
   pending?(): boolean
+  /** Sounds: how it is played. */
+  mix?: Mix
   tc?: Transcode
   res?: VResource
   started: boolean
@@ -983,19 +985,19 @@ export class VoiceSession {
       unheard
   }
 
-  async play(a: { path?: string; url?: string; volume?: number; interrupt?: boolean; inReplyTo?: string; toUserId?: string }): Promise<string> {
+  async play(a: { path?: string; url?: string; volume?: number; speed?: number; interrupt?: boolean; inReplyTo?: string; toUserId?: string }): Promise<string> {
     if (!this.conn || this.left) throw new Error('not connected')
     const hasPath = typeof a.path === 'string' && a.path !== ''
     const hasUrl = typeof a.url === 'string' && a.url !== ''
     if (hasPath === hasUrl) throw new Error('pass exactly one of path or url')
-    const volume = clampVolume(a.volume)
+    const mix = { volume: clampVolume(a.volume), speed: clampSpeed(a.speed) }
     let item: Omit<PlayItem, 'responseId' | 'answering'>
     let label: string
     if (hasPath) {
       const { real } = checkPlayPath(a.path!, this.ctx.config.mediaRoots, p => this.ctx.discord.assertSendable(p))
       label = basename(real)
       // A seekable fd, not a pipe: an M4A/MP4 with its index at the end plays nothing from a pipe.
-      item = { kind: 'file', label, started: false, input: async () => ({ data: { fd: openSync(real, 'r') }, args: playArgs(volume, 'fd') }) }
+      item = { kind: 'file', label, mix, started: false, input: async () => ({ data: { fd: openSync(real, 'r') }, args: playArgs('fd') }) }
     } else {
       // Static checks now (scheme, credentials, literal private address) so they are this call's error. The
       // download happens when the item's TURN comes, in full and with a deadline: a socket held open in the
@@ -1004,7 +1006,7 @@ export class VoiceSession {
       const u = checkPlayUrl(a.url!)
       label = `${u.host}${u.pathname}`
       const url = u.toString()
-      item = { kind: 'url', label, started: false, input: async () => ({ data: this.seekable(await this.ctx.downloadUrl(url)), args: playArgs(volume, 'fd') }) }
+      item = { kind: 'url', label, mix, started: false, input: async () => ({ data: this.seekable(await this.ctx.downloadUrl(url)), args: playArgs('fd') }) }
     }
     const resp = this.noteResponse({ tool: 'voice_play', file: label, inReplyTo: a.inReplyTo ?? null, toUserId: a.toUserId ?? null })
     if (a.interrupt) this.stop('interrupt', 'sounds')
@@ -1018,6 +1020,18 @@ export class VoiceSession {
     const ahead = this.sounds.queue.length - 1 + (this.sounds.current ? 1 : 0)
     this.pump(this.sounds)
     return `${ahead ? 'queued' : 'playing'} ${label}, length unknown until played (capped at 10 min)${ahead ? `; ${ahead} ahead of it` : ''}`
+  }
+
+  /** Change the sound playing now (or about to) without restarting it. Queued ones keep their own volume and speed. */
+  adjust(a: { volume?: unknown; speed?: unknown }): string {
+    if (a.volume === undefined && a.speed === undefined) throw new Error('pass volume, speed or both')
+    const it = this.sounds.current
+    if (!it?.mix) throw new Error('no sound is playing')
+    const old = it.mix
+    it.mix = { volume: a.volume === undefined ? old.volume : clampVolume(a.volume), speed: a.speed === undefined ? old.speed : clampSpeed(a.speed) }
+    this.sounds.player.adjust(it.mix)
+    const said = (k: keyof Mix) => `${k} ${old[k] === it.mix![k] ? '' : `${old[k]} → `}${it.mix![k]}`
+    return `${it.label}: ${said('volume')}, ${said('speed')}`
   }
 
   /** A downloaded file as a seekable fd: written 0600 to the private scratch dir, opened, and unlinked at once. */
@@ -1057,9 +1071,9 @@ export class VoiceSession {
     return cleared
   }
 
-  trackInfo(which: TrackName): { current: string | null; queued: number } {
+  trackInfo(which: TrackName): { current: string | null; queued: number; mix?: Mix } {
     const { current, queue } = this[which]
-    return { current: current?.label ?? null, queued: queue.length }
+    return { current: current?.label ?? null, queued: queue.length, mix: current?.mix }
   }
 
   private pump(tr: Track): void {
@@ -1076,7 +1090,7 @@ export class VoiceSession {
         if (Buffer.isBuffer(data) && data.length === 0) throw new Error('nothing to play')
         item.tc = transcode(this.ctx.config.ffmpegPath, args, data)
         item.tc.done.catch(e => this.error('ffmpeg', (e as Error).message))
-        item.res = tr.player.play(item.tc.stdout)
+        item.res = tr.player.play(item.tc.stdout, item.mix)
       } catch (e) {
         if (!(e instanceof TtsAborted)) this.error(item.kind === 'tts' ? 'tts' : 'play', (e as Error).message)
         if (tr.current === item) { tr.current = null; this.finishItem(item, null); this.pump(tr) }

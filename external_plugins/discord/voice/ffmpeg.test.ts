@@ -18,8 +18,8 @@ async function collect(r: NodeJS.ReadableStream): Promise<Buffer> {
 }
 
 describe('ffmpeg arguments', () => {
-  test('play: stdin only, protocol whitelist BEFORE the input, first audio stream only, length cap, volume', () => {
-    const a = playArgs(0.5)
+  test('play: stdin only, protocol whitelist BEFORE the input, first audio stream only, length cap', () => {
+    const a = playArgs()
     const wl = a.indexOf('-protocol_whitelist')
     expect(a[wl + 1]).toBe('pipe')
     expect(wl).toBeLessThan(a.indexOf('-i'))
@@ -27,7 +27,6 @@ describe('ffmpeg arguments', () => {
     expect(a.filter(x => x === '-i').length).toBe(1)
     expect(a[a.indexOf('-map') + 1]).toBe('0:a:0')
     expect(a[a.indexOf('-t') + 1]).toBe(String(MAX_PLAY_SECONDS))
-    expect(a).toContain('volume=0.50')
     expect(a.at(-1)).toBe('pipe:1')
     expect(a.slice(a.indexOf('-c:a'))).toEqual(['-c:a', 'pcm_s16le', '-ar', '48000', '-ac', '2', '-flush_packets', '1', '-f', 's16le', 'pipe:1'])   // what the mixer takes
   })
@@ -103,7 +102,7 @@ describe('ffmpeg for real (local, no network)', () => {
   test('a piped file plays', async () => {
     const wav = join(dir, 'tone.wav')
     spawnSync(FFMPEG, ['-v', 'error', '-f', 'lavfi', '-i', 'sine=duration=1', '-y', wav])
-    const ok = transcode(FFMPEG, playArgs(1), readFileSync(wav))
+    const ok = transcode(FFMPEG, playArgs(), readFileSync(wav))
     expect((await collect(ok.stdout)).length).toBeGreaterThan(100)
     await ok.done
   })
@@ -117,7 +116,7 @@ describe('ffmpeg for real (local, no network)', () => {
     const sdp = Buffer.from('v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=x\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 47123 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n')
     // The format whitelist would refuse an SDP before any protocol is opened; drop it here so this test still
     // isolates the PROTOCOL whitelist (a format added to the list later must not reopen nested URLs).
-    const pa = playArgs(1)
+    const pa = playArgs()
     const fi = pa.indexOf('-format_whitelist')
     const args = [...pa.slice(0, fi), ...pa.slice(fi + 2)].map(x => (x === 'error' ? 'info' : x))  // keep the protocol message in stderr
     const r = spawnSync(FFMPEG, args, { input: sdp, encoding: 'utf8', timeout: 10_000 })
@@ -145,7 +144,7 @@ describe('ffmpeg for real (local, no network)', () => {
     const dead = new PassThrough(); dead.on('error', () => {})
     dead.write(Buffer.alloc(100)); dead.destroy(new Error('socket timeout while queued'))
     await new Promise(r => setTimeout(r, 20))
-    const t = transcode(FFMPEG, playArgs(1), dead)
+    const t = transcode(FFMPEG, playArgs(), dead)
     t.stdout.resume()
     const r = await Promise.race([t.done.then(() => 'ended', () => 'ended (error)'), new Promise(res => setTimeout(() => res('STILL RUNNING'), 4000))])
     expect(r).not.toBe('STILL RUNNING')
@@ -169,9 +168,9 @@ describe('ffmpeg for real (local, no network)', () => {
 
   test('format/codec whitelists: common audio plays; anything else is refused before it is parsed', () => {
     const mp3 = spawnSync(FFMPEG, ['-v', 'error', '-f', 'lavfi', '-i', 'sine=duration=1', '-c:a', 'libmp3lame', '-f', 'mp3', 'pipe:1'], { maxBuffer: 1 << 24 }).stdout
-    expect(spawnSync(FFMPEG, playArgs(1), { input: mp3, maxBuffer: 1 << 24 }).stdout.length).toBeGreaterThan(1000)
+    expect(spawnSync(FFMPEG, playArgs(), { input: mp3, maxBuffer: 1 << 24 }).stdout.length).toBeGreaterThan(1000)
     const sdp = Buffer.from('v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=x\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 47123 RTP/AVP 0\r\n')
-    const r = spawnSync(FFMPEG, playArgs(1), { input: sdp, encoding: 'utf8' })
+    const r = spawnSync(FFMPEG, playArgs(), { input: sdp, encoding: 'utf8' })
     expect(r.stdout.length).toBe(0)
     expect(r.stderr).toContain("Format not on whitelist")
   })
@@ -179,30 +178,30 @@ describe('ffmpeg for real (local, no network)', () => {
   test('an M4A with its index at the END plays from a seekable fd (from a pipe it produces nothing)', async () => {
     const m4a = join(dir, 'moov-at-end.m4a')
     spawnSync(FFMPEG, ['-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=20', '-c:a', 'aac', '-b:a', '128k', '-y', m4a])
-    const piped = transcode(FFMPEG, playArgs(1), readFileSync(m4a))
+    const piped = transcode(FFMPEG, playArgs(), readFileSync(m4a))
     const pipedOut = await collect(piped.stdout)
     await piped.done.catch(() => {})
     expect(pipedOut.length).toBeLessThan(1000)                  // the control: the bug as it was
-    const viaFd = transcode(FFMPEG, playArgs(1, 'fd'), { fd: openSync(m4a, 'r') })
+    const viaFd = transcode(FFMPEG, playArgs('fd'), { fd: openSync(m4a, 'r') })
     const out = await collect(viaFd.stdout)
     await viaFd.done
     expect(out.length).toBeGreaterThan(100_000)
     // ...and the fd form is held to its own whitelist: fd input under a pipe whitelist is refused.
-    expect(() => transcode(FFMPEG, playArgs(1), { fd: openSync(m4a, 'r') })).toThrow('not stdin-only')
+    expect(() => transcode(FFMPEG, playArgs(), { fd: openSync(m4a, 'r') })).toThrow('not stdin-only')
   })
 
   test('a piped SOURCE is destroyed when ffmpeg is killed or exits first (no leaked file descriptor)', async () => {
     const wav = join(dir, 'long.wav')
     spawnSync(FFMPEG, ['-v', 'error', '-f', 'lavfi', '-i', 'sine=duration=30', '-y', wav])
     const a = createReadStream(wav, { highWaterMark: 1024 })
-    const t1 = transcode(FFMPEG, playArgs(1), a)
+    const t1 = transcode(FFMPEG, playArgs(), a)
     t1.stdout.resume()
     await new Promise(r => setTimeout(r, 200))
     t1.kill()
     await t1.done
     expect(a.destroyed).toBe(true)
     const b = createReadStream(wav, { highWaterMark: 1024 })
-    const capped = playArgs(1).map((x, i, arr) => (arr[i - 1] === '-t' ? '0.2' : x))
+    const capped = playArgs().map((x, i, arr) => (arr[i - 1] === '-t' ? '0.2' : x))
     const t2 = transcode(FFMPEG, capped, b)
     t2.stdout.resume()
     await t2.done
@@ -217,7 +216,7 @@ describe('ffmpeg for real (local, no network)', () => {
     chmodSync(fake, 0o700)
     process.env.VOICE_TEST_SHOULD_NOT_LEAK = 'leaked'
     try {
-      const t = transcode(fake, playArgs(1), Buffer.alloc(0))
+      const t = transcode(fake, playArgs(), Buffer.alloc(0))
       t.stdout.resume()
       await t.done
     } finally { delete process.env.VOICE_TEST_SHOULD_NOT_LEAK }
@@ -229,7 +228,7 @@ describe('ffmpeg for real (local, no network)', () => {
 
   test('the -t cap holds on a pipe: a long input is cut at MAX_PLAY_SECONDS', () => {
     // Checked on the argument list the real transcode uses, run on a 2 s cap variant so the test is quick.
-    const args = playArgs(1).map((x, i, a) => (a[i - 1] === '-t' ? '2' : x))
+    const args = playArgs().map((x, i, a) => (a[i - 1] === '-t' ? '2' : x))
     const long = spawnSync(FFMPEG, ['-v', 'error', '-f', 'lavfi', '-i', 'sine=duration=5', '-f', 'wav', 'pipe:1'], { maxBuffer: 10 * 1024 * 1024 })
     const r = spawnSync(FFMPEG, args, { input: long.stdout, maxBuffer: 10 * 1024 * 1024 })
     expect(r.status).toBe(0)

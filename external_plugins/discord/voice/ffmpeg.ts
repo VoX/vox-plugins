@@ -4,7 +4,8 @@
  *
  * ffmpeg reads STDIN ONLY. The plugin opens the file or the URL itself (after its own checks) and pipes
  * the bytes in; `-protocol_whitelist pipe` means a crafted input (an HLS playlist, a concat list, an
- * image2 pattern) cannot make ffmpeg open a file or a URL of its own choosing. Volume is applied here.
+ * image2 pattern) cannot make ffmpeg open a file or a URL of its own choosing. The volume and speed of
+ * what the bot SAYS are set here; a played sound's are the mixer's, so they can change while it plays.
  */
 
 import { spawn } from 'child_process'
@@ -14,11 +15,13 @@ import type { Readable } from 'stream'
 /** Hard cap on what one play can last, in seconds. ffprobe cannot always read a duration from a pipe. */
 export const MAX_PLAY_SECONDS = 600
 
-export function clampVolume(v: unknown): number {
+function clamped(name: string, v: unknown, lo: number, hi: number): number {
   const n = typeof v === 'number' ? v : v === undefined || v === null ? 1 : Number(v)
-  if (!Number.isFinite(n)) throw new Error(`volume must be a number 0-2, got ${JSON.stringify(v)}`)
-  return Math.min(2, Math.max(0, n))
+  if (!Number.isFinite(n)) throw new Error(`${name} must be a number ${lo}-${hi}, got ${JSON.stringify(v)}`)
+  return Math.min(hi, Math.max(lo, n))
 }
+export const clampVolume = (v: unknown): number => clamped('volume', v, 0, 2)
+export const clampSpeed = (v: unknown): number => clamped('speed', v, 0.5, 2)
 
 // Output: raw PCM on stdout, every packet flushed at once (streamed speech must not wait for a full buffer).
 const OUT = ['-c:a', 'pcm_s16le', '-ar', '48000', '-ac', '2', '-flush_packets', '1', '-f', 's16le', 'pipe:1']
@@ -57,7 +60,7 @@ export function ttsArgs(rate: number, volume = 1, speed = 1): string[] {
  * way an MP4/M4A with its index at the end can be read: from a pipe ffmpeg cannot seek back to it and
  * produces nothing); `'pipe'` reads stdin.
  */
-export function playArgs(volume: number, src: 'pipe' | 'fd' = 'pipe'): string[] {
+export function playArgs(src: 'pipe' | 'fd' = 'pipe'): string[] {
   return [
     ...HEAD,
     '-protocol_whitelist', src === 'fd' ? 'fd' : 'pipe',
@@ -68,7 +71,6 @@ export function playArgs(volume: number, src: 'pipe' | 'fd' = 'pipe'): string[] 
     '-vn', '-sn', '-dn',
     '-map_metadata', '-1',
     '-t', String(MAX_PLAY_SECONDS),
-    '-af', `volume=${clampVolume(volume).toFixed(2)}`,
     ...OUT,
   ]
 }

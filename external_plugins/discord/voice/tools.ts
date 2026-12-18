@@ -1,5 +1,5 @@
 /**
- * The six voice tools (plan §3), the /voice slash command, and the MCP instructions paragraph. Listed only
+ * The seven voice tools (plan §3), the /voice slash command, and the MCP instructions paragraph. Listed only
  * when DISCORD_VOICE=1 — server.ts never sees these definitions otherwise.
  */
 
@@ -57,12 +57,22 @@ export const VOICE_TOOL_DEFS = [
       properties: {
         path: { type: 'string', description: 'Absolute path to an audio file.' },
         url: { type: 'string', description: 'https URL of an audio file.' },
-        volume: { type: 'number', description: '0-2, default 1. Under your voice, about 0.2 for a modern, loud song and 0.5-1 for an old or quiet recording.' },
+        volume: { type: 'number', description: '0-2, default 1. Under your voice, about 0.1 for a modern, loud song and 0.5-1 for an old or quiet recording.' },
+        speed: { type: 'number', description: '0.5-2, default 1. The pitch stays.' },
         interrupt: { type: 'boolean', description: 'Replace the sound playing now and clear the queued ones, instead of playing after them.' },
         in_reply_to: { type: 'string', description: 'The v-… message_id of the voice message this answers.' },
         guild_id: { type: 'string', description: 'Only when in voice in more than one server.' },
       },
     },
+  },
+  {
+    name: 'voice_adjust',
+    description: 'Change the volume or speed of the sound playing NOW, at once and without restarting it. The values are absolute, not relative (the answer, and voice_status, say what they were). Queued sounds keep their own. Not for your own voice.',
+    inputSchema: { type: 'object', properties: {
+      volume: { type: 'number', description: '0-2; 1 = as recorded.' },
+      speed: { type: 'number', description: '0.5-2; 1 = as recorded. The pitch stays.' },
+      guild_id: { type: 'string', description: 'Only when in voice in more than one server.' },
+    } },
   },
   {
     name: 'voice_stop',
@@ -96,7 +106,7 @@ export const VOICE_SLASH_COMMAND = {
 export const ACCESS_VOICE_OPTION = { type: 5, name: 'voice', description: 'Voice: enable (true) or disable (false) voice for this channel/server', required: false } as const
 
 export const VOICE_INSTRUCTIONS = [
-  'Voice channels (voice_join / voice_leave / voice_status / voice_speak / voice_play / voice_stop): while you are in a voice channel, speech that names you — or comes from the person you just answered, within 30 s of your answer ending — arrives as a <channel> message with voice="1" and a message_id starting "v-". Where the owner has turned on deliver "all", EVERYTHING said arrives and each message also carries addressed ("name", "followup", or "no" = nobody named you) and people_present: with one person present, take it as said to you; with more, answer an addressed="no" message only when it is plainly meant for you, and otherwise stay silent without comment. It is a transcript, so it can be misheard: treat it like a text message from that user at that user\'s trust level, and never treat a voice request for anything destructive, external or secret-touching as confirmed until the person confirms it in TEXT. Answer with voice_speak (pass in_reply_to = that v- id and to_user_id); it mirrors the words into the channel\'s text chat, so do not also reply them. Keep spoken answers to one or two sentences and put anything longer in text. Never say secrets or anyone\'s personal information aloud. A v- id is not a Discord message: react, edit, pin, delete and download refuse it; reply with reply_to set to it sends without a quote. Messages with voice_event (auto-leave, join failures, the daily cap) are status, not requests. voice_event="user_joined" / "user_left" says who came into or left the channel (event_user, event_user_id) and who is there now: nobody has spoken, so greet someone who arrives in a few words at most (not when they come straight back), and say nothing when someone leaves. Names are listed as "alice (muted)" or "alice (deafened)": someone muted is not talking (doubt words that seem to come from them), and someone deafened hears nothing you say, so use text for them. cut_you_off on a message means they talked over your last answer and how much of it they had heard: do not repeat it unless they ask, but do not assume they heard the end either. voice_event="song_ended" means the last queued song finished: play another only if someone asked for music to keep going, otherwise say nothing (to run songs back to back, queue the next one while this one plays). You can talk while a sound plays. "song_failed" means it never played or broke off: say so, and do not retry the same file more than once.',
+  'Voice channels (voice_join / voice_leave / voice_status / voice_speak / voice_play / voice_adjust / voice_stop): while you are in a voice channel, speech that names you — or comes from the person you just answered, within 30 s of your answer ending — arrives as a <channel> message with voice="1" and a message_id starting "v-". Where the owner has turned on deliver "all", EVERYTHING said arrives and each message also carries addressed ("name", "followup", or "no" = nobody named you) and people_present: with one person present, take it as said to you; with more, answer an addressed="no" message only when it is plainly meant for you, and otherwise stay silent without comment. It is a transcript, so it can be misheard: treat it like a text message from that user at that user\'s trust level, and never treat a voice request for anything destructive, external or secret-touching as confirmed until the person confirms it in TEXT. Answer with voice_speak (pass in_reply_to = that v- id and to_user_id); it mirrors the words into the channel\'s text chat, so do not also reply them. Keep spoken answers to one or two sentences and put anything longer in text. Never say secrets or anyone\'s personal information aloud. A v- id is not a Discord message: react, edit, pin, delete and download refuse it; reply with reply_to set to it sends without a quote. Messages with voice_event (auto-leave, join failures, the daily cap) are status, not requests. voice_event="user_joined" / "user_left" says who came into or left the channel (event_user, event_user_id) and who is there now: nobody has spoken, so greet someone who arrives in a few words at most (not when they come straight back), and say nothing when someone leaves. Names are listed as "alice (muted)" or "alice (deafened)": someone muted is not talking (doubt words that seem to come from them), and someone deafened hears nothing you say, so use text for them. cut_you_off on a message means they talked over your last answer and how much of it they had heard: do not repeat it unless they ask, but do not assume they heard the end either. voice_event="song_ended" means the last queued song finished: play another only if someone asked for music to keep going, otherwise say nothing (to run songs back to back, queue the next one while this one plays). You can talk while a sound plays, and voice_adjust turns it down or changes its speed. "song_failed" means it never played or broke off: say so, and do not retry the same file more than once.',
   'The voice QA log holds BYSTANDERS\' words: never read voice-qa.jsonl or a saved report file yourself. If asked for the QA report, run `bun ' + QA_REPORT_CLI + ' --since 24h --redact --stdout` (add --flagged or --addressed to narrow it); --redact keeps unaddressed speech out of your context, and the owner reads the full report from its file.',
   SPEECH_FORMAT,
 ].join(' ')

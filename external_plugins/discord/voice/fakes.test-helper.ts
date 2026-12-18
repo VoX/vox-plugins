@@ -14,7 +14,7 @@ import type { Readable } from 'stream'
 import { VoiceRuntime } from './runtime'
 import { loadVoiceConfig, type VoiceConfig } from './config'
 import type { FetchLike } from './gemini'
-import type { ConnStatus, DiscordSide, VConn, VMixer, VoiceLib, VPlayer, VReceiveStream } from './types'
+import type { ConnStatus, DiscordSide, Mix, VConn, VMixer, VoiceLib, VPlayer, VReceiveStream } from './types'
 import type { QaRecord } from './qa'
 import type { PacketDecoder } from './vad'
 
@@ -119,7 +119,9 @@ export class FakePlayer implements VPlayer {
   played = 0
   private playingCbs: Array<() => void> = []
   private idleCbs: Array<() => void> = []
-  play(pcm: Readable) { this.plays.push(pcm); pcm.resume(); this.st = 'buffering'; return { playbackMs: () => this.played } }
+  mixes: Array<Mix | undefined> = []
+  adjust(m: Mix) { this.mixes.push(m) }
+  play(pcm: Readable, m?: Mix) { this.mixes.push(m); this.plays.push(pcm); pcm.resume(); this.st = 'buffering'; return { playbackMs: () => this.played } }
   stop() { this.stops++; if (this.st !== 'idle') { this.st = 'idle'; for (const cb of this.idleCbs) cb() } }
   status() { return this.st }
   onPlaying(cb: () => void) { this.playingCbs.push(cb) }

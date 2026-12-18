@@ -3,21 +3,22 @@
  * plays, and each track starts and stops on its own.
  *
  * ffmpeg hands each track raw PCM (48 kHz stereo s16le). The Discord player asks for one packet every 20 ms; each time
- * one frame is taken from every track that has one, they are added (clipped at full scale) and encoded. Between sounds
+ * one frame is taken from every track that has one, at that track's volume and speed, they are added (clipped at full scale) and encoded. Between sounds
  * there is no stream at all, so the bot's "speaking" ring goes out as before. Nothing here knows about Discord: the
  * output is a MixOut (adapter.ts).
  */
 
 import { Readable } from 'stream'
 import type { FrameEncoder } from './opus'
-import type { VPlayer, VResource } from './types'
+import { FRAME, PcmReader } from './pcm'
+import type { Mix, VPlayer, VResource } from './types'
 
 export const FRAME_MS = 20
 /** 20 ms of 48 kHz stereo s16le. */
 export const FRAME_BYTES = 3840
 /** A track reads ahead this much, then lets ffmpeg wait: a 10 minute song is 115 MB of PCM. */
-const READ_AHEAD = 50 * FRAME_BYTES
-const READ_AGAIN = 25 * FRAME_BYTES
+const READ_AHEAD = 50 * FRAME
+const READ_AGAIN = 25 * FRAME
 /** A started track that has had nothing to give for this long (5 s) is over: a streamed answer may hiccup, not hang. */
 export const MAX_MISSED_FRAMES = 250
 
@@ -33,7 +34,8 @@ export interface MixOut {
   onError(cb: (e: Error) => void): void
 }
 
-type Take = { src: Readable; chunks: Buffer[]; bytes: number; ended: boolean; started: boolean; frames: number; missed: number }
+/** `gain`: the volume the last frame ended on; the next one slides from it to `mix.volume`, so a change never clicks. */
+type Take = { src: Readable; pcm: PcmReader; mix: Mix; gain: number; ended: boolean; started: boolean; frames: number; missed: number }
 
 class Track implements VPlayer {
   take: Take | null = null
@@ -42,21 +44,21 @@ class Track implements VPlayer {
   private errors: Array<(e: Error) => void> = []
   constructor(private wake: () => void, private waiting: () => boolean) {}
 
-  play(pcm: Readable): VResource {
+  play(pcm: Readable, mix: Mix = { volume: 1, speed: 1 }): VResource {
     this.drop()
-    const t: Take = { src: pcm, chunks: [], bytes: 0, ended: false, started: false, frames: 0, missed: 0 }
+    const t: Take = { src: pcm, pcm: new PcmReader(), mix, gain: mix.volume, ended: false, started: false, frames: 0, missed: 0 }
     this.take = t
     const end = () => {
       if (t.ended) return
       t.ended = true
       if (this.take !== t) return
-      if (t.bytes === 0) this.finish(t)
+      if (t.pcm.left() === 0) this.finish(t)
       else this.wake()
     }
     pcm.on('data', (d: Buffer) => {
       if (this.take !== t) return
-      t.chunks.push(d); t.bytes += d.length
-      if (t.bytes >= READ_AHEAD) pcm.pause()
+      t.pcm.push(d)
+      if (t.pcm.left() >= READ_AHEAD) pcm.pause()
       if (!t.started) this.wake()
     })
     pcm.on('end', end)
@@ -65,6 +67,8 @@ class Track implements VPlayer {
     if (pcm.destroyed || pcm.readableEnded) queueMicrotask(end)   // its events are already gone
     return { playbackMs: () => t.frames * FRAME_MS }
   }
+
+  adjust(mix: Mix): void { if (this.take) this.take.mix = mix }
 
   stop(): void {
     if (!this.take) return
@@ -83,31 +87,25 @@ class Track implements VPlayer {
   /** Something to mix now, or a started track whose next audio is late. */
   audible(): boolean {
     const t = this.take
-    return t !== null && (t.started || t.bytes >= FRAME_BYTES || (t.ended && t.bytes > 0))
+    return t !== null && (t.started || t.pcm.ready(t.mix.speed) || (t.ended && t.pcm.left() > 0))
   }
 
   /** Add this track's next frame to `acc`. What that sets off (started, over) goes to `after`, to run once the frame is out. */
-  mix(acc: Int32Array, scratch: Buffer, after: Array<() => void>): void {
+  mix(acc: Int32Array, frame: Float32Array, after: Array<() => void>): void {
     const t = this.take
     if (!t) return
-    if (t.bytes < FRAME_BYTES && !t.ended) {
+    if (!t.pcm.ready(t.mix.speed) && !t.ended) {
       if (t.started && ++t.missed >= MAX_MISSED_FRAMES) after.push(() => this.finish(t))
       return
     }
-    let at = 0
-    while (at < FRAME_BYTES && t.chunks.length) {
-      const c = t.chunks[0]!, n = Math.min(c.length, FRAME_BYTES - at)
-      c.copy(scratch, at, 0, n); at += n
-      if (n === c.length) t.chunks.shift()
-      else t.chunks[0] = c.subarray(n)
-    }
-    t.bytes -= at
-    scratch.fill(0, at)
-    for (let i = 0; i < acc.length; i++) acc[i] = acc[i]! + scratch.readInt16LE(i * 2)
+    t.pcm.next(t.mix.speed, frame)
+    const g = t.gain, slide = (t.mix.volume - g) / FRAME
+    for (let i = 0; i < acc.length; i++) acc[i] = acc[i]! + Math.round(frame[i]! * (g + slide * ((i >> 1) + 1)))
+    t.gain = t.mix.volume
     t.frames++; t.missed = 0
     if (!t.started) { t.started = true; after.push(() => { if (this.take === t) for (const cb of this.playing) cb() }) }
-    if (t.bytes < READ_AGAIN && t.src.isPaused()) t.src.resume()
-    if (t.ended && t.bytes === 0) after.push(() => this.finish(t))
+    if (t.pcm.left() < READ_AGAIN && t.src.isPaused()) t.src.resume()
+    if (t.ended && t.pcm.left() === 0) after.push(() => this.finish(t))
   }
 
   private finish(t: Take): void {
@@ -118,7 +116,6 @@ class Track implements VPlayer {
     const t = this.take
     this.take = null
     if (!t) return
-    t.chunks = []; t.bytes = 0
     try { t.src.destroy() } catch {}
   }
 }
@@ -129,7 +126,8 @@ export class Mixer {
   private tracks: Track[]
   private stream: Readable | null = null
   private acc = new Int32Array(FRAME_BYTES / 2)
-  private scratch = Buffer.alloc(FRAME_BYTES)
+  private frame = new Float32Array(FRAME_BYTES / 2)
+  private packet = Buffer.alloc(FRAME_BYTES)
   private closed = false
 
   constructor(private out: MixOut, private encoder: () => FrameEncoder) {
@@ -172,8 +170,8 @@ export class Mixer {
     }
     const after: Array<() => void> = []
     this.acc.fill(0)
-    for (const t of this.tracks) t.mix(this.acc, this.scratch, after)
-    const pcm = this.scratch
+    for (const t of this.tracks) t.mix(this.acc, this.frame, after)
+    const pcm = this.packet
     for (let i = 0; i < this.acc.length; i++) pcm.writeInt16LE(Math.max(-32768, Math.min(32767, this.acc[i]!)), i * 2)
     let pkt: Buffer
     try { pkt = enc.encode(pcm) } catch (e) { this.stream = null; s.push(null); this.fail(e as Error); return }

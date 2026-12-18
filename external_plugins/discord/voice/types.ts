@@ -45,10 +45,15 @@ export interface VResource {
   playbackMs(): number
 }
 
+/** How a sound is played; both can change while it plays. */
+export type Mix = { volume: number; speed: number }
+
 /** One track of the mixer. */
 export interface VPlayer {
   /** Play raw PCM (48 kHz stereo s16le), replacing what this track plays. */
-  play(pcm: Readable): VResource
+  play(pcm: Readable, mix?: Mix): VResource
+  /** Change what is playing now, from the next 20 ms on. */
+  adjust(mix: Mix): void
   /** Reports idle synchronously when something was playing or buffering. */
   stop(): void
   status(): 'idle' | 'buffering' | 'playing' | 'autopaused'

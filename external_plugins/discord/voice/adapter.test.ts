@@ -64,7 +64,7 @@ describe('real @discordjs/voice, no network', () => {
   test('a long sound is read as it plays: 10 minutes of PCM is never held in memory', async () => {
     const { mixer, packets } = await rig()
     const wav = spawnSync(ff, ['-v', 'error', '-f', 'lavfi', '-i', 'sine=duration=600:sample_rate=8000', '-f', 'wav', 'pipe:1'], { maxBuffer: 1 << 25 }).stdout
-    const tc = transcode(ff, playArgs(0.2), wav)
+    const tc = transcode(ff, playArgs(), wav)
     let bytes = 0
     const on = tc.stdout.on.bind(tc.stdout)
     ;(tc.stdout as any).on = (ev: string, cb: (d: Buffer) => void) => on(ev, ev === 'data' ? (d: Buffer) => { bytes += d.length; cb(d) } : cb)
@@ -122,7 +122,7 @@ describe('real @discordjs/voice, no network', () => {
       client, hooks: {} as any, env: { DISCORD_VOICE: '1', DISCORD_VOICE_QA_DIR: join(dir, 'qa') },
       claudeHome: join(dir, '.claude'), stateDir: join(dir, 'state'), presenceFile: null, pluginDir: join(import.meta.dir, '..'), log: () => {},
     })
-    expect(rt.toolDefs.map(t => t.name)).toEqual(['voice_join', 'voice_leave', 'voice_status', 'voice_speak', 'voice_play', 'voice_stop'])
+    expect(rt.toolDefs.map(t => t.name)).toEqual(['voice_join', 'voice_leave', 'voice_status', 'voice_speak', 'voice_play', 'voice_adjust', 'voice_stop'])
     expect(rt.status()).toContain('not in any voice channel')
     await expect(rt.callTool('voice_join', { channel_id: '123456789012345678' })).rejects.toThrow('not found')
   })
