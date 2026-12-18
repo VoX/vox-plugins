@@ -547,4 +547,7 @@ version bump through the standing rollout (edit in `~/projects/vox-plugins`, nev
 - **Rejoin "< 10 min old"** is read as "the connection was alive < 10 min ago" (`alive_at`, refreshed every tick).
 - **Voice tools take an optional `guild_id`**, needed only when in voice in more than one server.
 - **The mirror** posts the words without the performance tags.
+- **`voice.names` is ADDED to the bot's own names** (username, display name, server nickname, and their splits) rather
+  than replacing them, and the STT name hint lists every one of them. A clip of "testclaw" under a hint naming only
+  "tinyclaw" came back as "this one", worse than no hint ("Test one") — measured by the parent.
 

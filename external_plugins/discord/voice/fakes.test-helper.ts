@@ -7,7 +7,7 @@
  */
 
 import { EventEmitter } from 'events'
-import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from 'fs'
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import type { Readable } from 'stream'
@@ -162,7 +162,8 @@ export class FakeDiscord implements DiscordSide {
   missingPerms: string[] = []
   kind: 'voice' | 'stage' | 'other' = 'voice'
   botUserId() { return BOT }
-  botNames() { return { username: 'tinyclaw', displayName: null } }
+  names = { username: 'tinyclaw', displayName: null as string | null, guildName: null as string | null }
+  botNames() { return this.names }
   async voiceChannel(id: string) { return id === VC ? { id, guildId: GUILD, name: 'General', kind: this.kind, adapterCreator: {}, missingPerms: this.missingPerms } : null }
   presentUserIds() { return [BOT, ...this.present] }
   async isBot(u: string) { return this.bots.get(u) ?? false }
@@ -191,6 +192,7 @@ export type GeminiMock = {
   stt: Array<string | (() => Promise<string>)>
   ttsFail: boolean
   ttsBodies: any[]
+  sttPrompts: string[]
   urls: string[]
   headers: Array<Record<string, string>>
 }
@@ -198,7 +200,7 @@ export type GeminiMock = {
 export function geminiMock(): GeminiMock {
   const pcm = Buffer.alloc(24000 * 2 / 5)  // 200 ms of silence
   const m: GeminiMock = {
-    sttCalls: 0, ttsCalls: 0, stt: [], ttsFail: false, ttsBodies: [], urls: [], headers: [],
+    sttCalls: 0, ttsCalls: 0, stt: [], ttsFail: false, ttsBodies: [], sttPrompts: [], urls: [], headers: [],
     fetch: async (url, init) => {
       m.urls.push(url); m.headers.push(init.headers)
       const body = JSON.parse(init.body)
@@ -213,6 +215,7 @@ export function geminiMock(): GeminiMock {
         return { ok: true, status: 200, text: async () => sse }
       }
       m.sttCalls++
+      m.sttPrompts.push(String(body.contents?.[0]?.parts?.[0]?.text ?? ''))
       const next = m.stt.shift() ?? ''
       const text = typeof next === 'function' ? await next() : next
       return { ok: true, status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text }] } }] }) }
@@ -250,10 +253,16 @@ export function makeHarness(env: Record<string, string> = {}): Harness {
   const gem = geminiMock()
   const clock = new FakeClock()
   const logs: string[] = []
-  const rt = new VoiceRuntime({
-    config, lib, discord, fetch: gem.fetch, stateDir: join(dir, 'state'), presenceFile: null, pluginVersion: 'test',
-    now: clock.now, log: m => logs.push(m), timers: clock,
-  })
+  let rt: VoiceRuntime
+  try {
+    rt = new VoiceRuntime({
+      config, lib, discord, fetch: gem.fetch, stateDir: join(dir, 'state'), presenceFile: null, pluginVersion: 'test',
+      now: clock.now, log: m => logs.push(m), timers: clock,
+    })
+  } catch (e) {
+    rmSync(dir, { recursive: true, force: true })   // a refused QA dir must not leak the temp dir
+    throw e
+  }
   return {
     rt, lib, discord, gem, clock, config, dir, logs,
     qa: () => rt.qa.readAll(),

@@ -207,6 +207,19 @@ describe('listening', () => {
     expect(x.gem.sttCalls).toBe(0)
   })
 
+  test('the STT name hint lists EVERY configured voice.names entry AND the bot\'s real names; so does the matcher', async () => {
+    const x = h()
+    x.discord.names = { username: 'testclaw', displayName: 'Test Claw', guildName: 'clawsy' }
+    x.discord.access.groups[VC].voice = { enabled: true, names: ['tinyclaw', 'tiny claw', 'the dragon'] }
+    await x.rt.callTool('voice_join', { channel_id: VC })
+    await say(x, A, 50, 'testclaw what time is it')
+    await x.clock.advance(2000)
+    const prompt: string = x.gem.sttPrompts[0]!
+    for (const n of ['tinyclaw', 'tiny claw', 'the dragon', 'testclaw', 'test claw', 'clawsy']) expect(prompt).toContain(`"${n}"`)
+    // The bot's own username addresses it even though voice.names did not list it.
+    expect(x.kinds('outcome')[0]!.outcome).toBe('delivered')
+  })
+
   test('allowFrom excludes other speakers', async () => {
     const x = h()
     x.discord.access.groups[VC].allowFrom = [A]

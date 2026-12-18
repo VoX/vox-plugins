@@ -79,7 +79,8 @@ export type Health = { quota_alarm: boolean; logged_out: boolean }
 
 export interface DiscordSide {
   botUserId(): string
-  botNames(): { username: string; displayName: string | null }
+  /** username, global display name, and (with a guild) the bot's display name THERE (its nickname, if any). */
+  botNames(guildId?: string): { username: string; displayName: string | null; guildName?: string | null }
   voiceChannel(channelId: string): Promise<VoiceChannelInfo | null>
   /** User ids with a voice state in that channel (from guild.voiceStates, not the member cache). */
   presentUserIds(guildId: string, channelId: string): string[]

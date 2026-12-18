@@ -81,6 +81,11 @@ describe('transcribe', () => {
     expect(b.contents[0].parts[1].inline_data).toEqual({ mime_type: 'audio/ogg', data: Buffer.from([1, 2, 3]).toString('base64') })
     expect(b.contents[0].parts[0].text).toBe('Transcribe this speech verbatim; output only the words. Speakers may address a voice bot by name: "tinyclaw" or "tiny claw" (spell it that way). If there is no speech, output nothing.')
     expect(sttPrompt([])).toBe('Transcribe this speech verbatim; output only the words. If there is no speech, output nothing.')
+    // EVERY name, never truncated (a partial hint made "testclaw" come back as "this one").
+    const many = ['testclaw', 'test claw', 'tinyclaw', 'tiny claw', 'claw bot', 'Test Claw', 'the dragon']
+    const p = sttPrompt(many)
+    for (const n of ['testclaw', 'test claw', 'tinyclaw', 'tiny claw', 'claw bot', 'the dragon']) expect(p).toContain(`"${n}"`)
+    expect(p.split('"Test Claw"').length - 1).toBe(0)   // a case-only duplicate is listed once
   })
   test('an HTTP error that ECHOES the key is scrubbed before it becomes an error message', async () => {
     const m = mockFetch(() => ({ status: 403, body: `{"error":"API key ${FAKE_KEY} not valid; see ?key=${FAKE_KEY}"}` }))

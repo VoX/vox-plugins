@@ -192,15 +192,22 @@ export class VoiceSession {
 
   // ── names, notice ─────────────────────────────────────────────────────────────────────────────────
 
+  /**
+   * Every name the bot answers to here: the channel's voice.names PLUS the bot's real username, display name
+   * and server nickname (and their word-boundary splits). Used for both the matcher and the STT name hint;
+   * a hint that lists only some names makes the transcriber force speech onto the wrong one.
+   */
   names(): string[] {
-    if (this.policy.settings.names) return this.policy.settings.names
-    const b = this.ctx.discord.botNames()
-    return defaultVoiceNames(b.username, b.displayName)
+    const b = this.ctx.discord.botNames(this.guildId)
+    const own = [...defaultVoiceNames(b.username, b.displayName), ...(b.guildName ? defaultVoiceNames(b.guildName) : [])]
+    const out: string[] = []
+    for (const n of [...(this.policy.settings.names ?? []), ...own]) if (!out.some(x => x.toLowerCase() === n.toLowerCase())) out.push(n)
+    return out
   }
 
   private botLabel(): string {
-    const b = this.ctx.discord.botNames()
-    return b.displayName || b.username
+    const b = this.ctx.discord.botNames(this.guildId)
+    return b.guildName || b.displayName || b.username
   }
 
   fullNotice(): string {

@@ -118,7 +118,8 @@ is turned on per channel or per server with a `voice` object on the same `groups
     "allowFrom": [],                  // ALSO whose speech is handled; empty = everyone in the call
     "voice": {
       "enabled": true,                // must be exactly true
-      "names": ["tinyclaw", "tiny claw"],  // spoken names that address the bot; omit to derive from its username
+      "names": ["tinyclaw", "tiny claw"],  // EXTRA spoken names; the bot's own username, display name and server
+                                           // nickname always count too, and ALL of them go into the transcriber's hint
       "deliver": "addressed",         // "addressed" = listen; "off" = speak only, never listen
       "bargeIn": "answered",          // the person being answered can interrupt; "off" = nobody
       "mirror": true,                 // post what the bot says into the channel's text chat

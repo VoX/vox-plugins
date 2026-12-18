@@ -105,7 +105,11 @@ export function makeDiscordSide(client: Client, hooks: ServerHooks): DiscordSide
   const bots = new Map<string, boolean>()
   return {
     botUserId: () => client.user?.id ?? '',
-    botNames: () => ({ username: client.user?.username ?? 'bot', displayName: client.user?.globalName ?? null }),
+    botNames: guildId => ({
+      username: client.user?.username ?? 'bot',
+      displayName: client.user?.globalName ?? null,
+      guildName: guildId ? client.guilds.cache.get(guildId)?.members.me?.displayName ?? null : null,
+    }),
     async voiceChannel(id) {
       const ch = await client.channels.fetch(id).catch(() => null)
       if (!ch || !('guild' in ch) || !ch.guild) return null

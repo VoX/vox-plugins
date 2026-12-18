@@ -100,11 +100,19 @@ async function callGemini(opts: {
 }
 
 /**
- * The transcription prompt, with a NAME HINT from the channel's voice.names. Measured on real clips: without
- * the hint the model heard "Test one" and "Tesla" for a bot's name; with it, every clip got the name right.
+ * The transcription prompt, with a NAME HINT listing EVERY name the bot answers to (the channel's voice.names
+ * AND the bot's own username / display name / server nickname). Measured on real clips: without a hint
+ * the model heard "Test one" for "testclaw"; with a hint naming only "tinyclaw" it heard "this one" —
+ * WORSE than no hint. So the list is never truncated and never just a default.
  */
 export function sttPrompt(botNames: readonly string[]): string {
-  const names = [...new Set(botNames.map(n => n.trim()).filter(Boolean))].slice(0, 4)
+  const seen = new Set<string>()
+  const names: string[] = []
+  for (const n of botNames.map(x => x.trim()).filter(Boolean)) {
+    if (seen.has(n.toLowerCase())) continue
+    seen.add(n.toLowerCase())
+    names.push(n)
+  }
   const hint = names.length
     ? ` Speakers may address a voice bot by name: ${names.map(n => `"${n}"`).join(' or ')} (spell it that way).`
     : ''
