@@ -158,6 +158,8 @@ someone bouncing in and out is reported at most once a minute after their first 
 not reported, and the QA log records only that an event happened. `DISCORD_VOICE_JOIN_EVENTS=0` turns it off.
 People are listed with `(muted)` or `(deafened)`, `voice_speak` says when the person it answers is deafened, and a
 message from someone who talked over the last answer carries `cut_you_off` with how much of it they had heard.
+`song_ended` arrives when the last queued `voice_play` finishes and someone is there; `song_failed` when one never
+played or broke off. Songs that were stopped on purpose are not reported.
 
 **`/voice`** (registered only with `DISCORD_VOICE=1`; anyone, about themselves): `optout` (stops capture at once,
 including mid-sentence and anything already transcribed but not yet delivered), `optin`, `forget` (deletes your QA
@@ -392,6 +394,12 @@ portal; if Discord refuses, the error says so and a prefix `query` works
 without it.
 
 ## Changelog
+
+### 0.9.4 (2026-12-18): songs ending, restarts
+
+- The assistant is told when the last queued song finishes (`song_ended`) or one fails (`song_failed`).
+- A deliberate restart no longer uses up the one automatic rejoin per 30 minutes: a clean exit after 2 minutes
+  connected lets the next start rejoin. Crash loops still meet the cooldown.
 
 ### 0.9.3 (2026-12-18): who joins and leaves
 

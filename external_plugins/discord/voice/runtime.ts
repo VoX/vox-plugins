@@ -29,6 +29,8 @@ export const INBOUND_MEMORY_MS = 120_000
 export const FORGET_COOLDOWN_MS = 10 * 60_000
 export const REJOIN_MAX_AGE_MS = 10 * 60_000
 export const REJOIN_COOLDOWN_MS = 30 * 60_000
+/** A connection this old at a CLEAN exit proves the last rejoin was fine, so the next start may rejoin at once. */
+export const REJOIN_PROVEN_MS = 2 * 60_000
 
 export type RejoinEntry = { channel_id: string; joined_at: number; alive_at: number }
 export type VoiceState = { connections: Record<string, RejoinEntry>; rejoin_attempted_at?: number | null }
@@ -36,7 +38,8 @@ export type VoiceState = { connections: Record<string, RejoinEntry>; rejoin_atte
 /**
  * Plan §2.8: on start, rejoin only if the connection was alive < 10 min ago AND no rejoin was attempted
  * in the last 30 min. The attempt marker is written BEFORE the rejoin, so a native crash during the join
- * cannot loop: the next start sees the marker and stays out.
+ * cannot loop: the next start sees the marker and stays out. A clean exit after REJOIN_PROVEN_MS connected clears it
+ * (a deliberate restart is not a crash loop); anything that restarts faster than that still meets the cooldown.
  */
 export function rejoinDecision(e: RejoinEntry, attemptedAt: number | null | undefined, now: number): 'rejoin' | 'stale' | 'cooldown' {
   if (now - e.alive_at >= REJOIN_MAX_AGE_MS) return 'stale'
@@ -576,6 +579,8 @@ export class VoiceRuntime {
   async shutdown(): Promise<void> {
     for (const r of this.repeats) this.timers.clearRepeat(r)
     const keep = this.readState()
+    const live = [...this.sessions.values()].filter(s => !s.left)
+    if (live.length > 0 && live.every(s => this.now() - s.joinedAt >= REJOIN_PROVEN_MS)) keep.rejoin_attempted_at = null
     await Promise.all([...this.sessions.values()].map(s => s.leave('shutdown', { silent: true })))
     this.writeJson(this.stateFile, keep)
   }

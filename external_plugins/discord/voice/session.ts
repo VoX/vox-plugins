@@ -228,6 +228,8 @@ export class VoiceSession {
   private planner: DeliveryPlanner
   private deliveries: Delivered[] = []
   private presence = new Map<string, Presence>()
+  /** Inside stop(): what finishes now was stopped on purpose. */
+  private stopping = false
   private cutOff = new Map<string, { at: number; heard: string }>()
   /** Follow-up windows per person being answered: until when (Infinity while their answer plays). */
   private followups = new Map<string, number>()
@@ -1031,6 +1033,12 @@ export class VoiceSession {
 
   /** Stop playback and clear the queue. Returns how many queued items were dropped. */
   stop(reason: string): number {
+    // player.stop() reports its Idle synchronously, which looks exactly like a song that ended by itself.
+    this.stopping = true
+    try { return this.stopAll(reason) } finally { this.stopping = false }
+  }
+
+  private stopAll(reason: string): number {
     this.stopGen++
     const cleared = this.queue.length
     for (const it of this.queue) this.finishItem(it, reason)
@@ -1177,6 +1185,7 @@ export class VoiceSession {
       played_ms: pb.playedMs, total_ms: pb.tool === 'voice_play' ? pb.playedMs : Math.round(pb.totalMs),
       expected_ms: pb.expectedMs, interrupted_by: pb.interruptedBy,
     })
+    if (pb.tool === 'voice_play') this.songOver(item.label, pb)
     const now = this.ctx.now()
     // The person being answered gets the follow-up window from the END of a spoken answer they HEARD.
     if (pb.tool === 'voice_speak' && pb.answering && pb.firstAudioAt !== null && this.followups.get(pb.answering) === Infinity) {
@@ -1190,6 +1199,24 @@ export class VoiceSession {
     const sp = this.spoken.find(x => x.responseId === pb.responseId)
     if (sp) sp.to = now
     this.spoken = this.spoken.filter(x => x.to === null || now - x.to < 120_000)
+  }
+
+  /**
+   * A song finished, or never played. Told only when it is news: not when someone stopped it, not with another song
+   * already queued behind it, not to an empty room.
+   */
+  private songOver(label: string, pb: Playback): void {
+    if (this.stopping || this.left || this.ctx.discord.dunk(this.channelId)) return
+    const humans = this.humansPresent()
+    if (humans.length === 0) return
+    const failed = pb.firstAudioAt === null || pb.interruptedBy === 'nothing_played' || pb.interruptedBy === 'stalled'
+    const more = this.queue.filter(q => q.kind !== 'tts').length
+    if (!failed && more > 0) return
+    const sec = Math.round(pb.playedMs / 1000)
+    const time = `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`
+    this.ctx.voiceEvent(this.channelId, failed ? 'song_failed' : 'song_ended',
+      failed ? `${label} ${pb.firstAudioAt === null || sec === 0 ? 'did not play' : `broke off after ${time}`}${more ? `; ${more} more queued` : '; nothing else queued'}`
+        : `${label} finished (${time}); nothing else queued; here now: ${humans.map(u => this.labelled(u)).join(', ')}`)
   }
 
   /** Only the person being answered can barge in, after 0.4 s of continuous speech (plan §2.5). */
