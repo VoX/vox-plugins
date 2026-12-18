@@ -1,0 +1,97 @@
+import { test, expect, describe, beforeAll, afterAll } from 'bun:test'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { tmpdir } from 'os'
+import { join } from 'path'
+import { spawnSync } from 'child_process'
+import { playArgs, ttsArgs, clampVolume, transcode, MAX_PLAY_SECONDS } from './ffmpeg'
+import { parseOggPages } from './ogg'
+
+const FFMPEG = process.env.DISCORD_VOICE_FFMPEG ?? 'ffmpeg'
+let dir = ''
+beforeAll(() => { dir = mkdtempSync(join(tmpdir(), 'voice-ffmpeg-')) })
+afterAll(() => { if (dir) rmSync(dir, { recursive: true, force: true }) })
+
+async function collect(r: NodeJS.ReadableStream): Promise<Buffer> {
+  const parts: Buffer[] = []
+  for await (const c of r as AsyncIterable<Buffer>) parts.push(Buffer.from(c))
+  return Buffer.concat(parts)
+}
+
+describe('ffmpeg arguments', () => {
+  test('play: stdin only, protocol whitelist BEFORE the input, first audio stream only, length cap, volume', () => {
+    const a = playArgs(0.5)
+    const wl = a.indexOf('-protocol_whitelist')
+    expect(a[wl + 1]).toBe('pipe')
+    expect(wl).toBeLessThan(a.indexOf('-i'))
+    expect(a[a.indexOf('-i') + 1]).toBe('pipe:0')
+    expect(a.filter(x => x === '-i').length).toBe(1)
+    expect(a[a.indexOf('-map') + 1]).toBe('0:a:0')
+    expect(a[a.indexOf('-t') + 1]).toBe(String(MAX_PLAY_SECONDS))
+    expect(a).toContain('volume=0.50')
+    expect(a.at(-1)).toBe('pipe:1')
+    expect(a[a.indexOf('-f', a.indexOf('-i')) + 1]).toBe('ogg')
+  })
+  test('tts: raw s16le mono at the given rate, from stdin', () => {
+    const a = ttsArgs(24000)
+    expect(a.slice(a.indexOf('-f'), a.indexOf('-i'))).toEqual(['-f', 's16le', '-ar', '24000', '-ac', '1'])
+    expect(() => ttsArgs(12.5)).toThrow()
+  })
+  test('volume is a clamped NUMBER, so it cannot smuggle a filter graph', () => {
+    expect(clampVolume(undefined)).toBe(1)
+    expect(clampVolume(5)).toBe(2)
+    expect(clampVolume(-1)).toBe(0)
+    expect(() => clampVolume('1,aevalsrc=0' as unknown)).toThrow()
+    expect(() => clampVolume(NaN)).toThrow()
+  })
+  test('transcode refuses an invocation that is not stdin-only with a whitelist', () => {
+    expect(() => transcode(FFMPEG, ['-i', 'pipe:0', 'pipe:1'], Buffer.alloc(0))).toThrow('not stdin-only')
+    expect(() => transcode(FFMPEG, ['-i', '/etc/passwd', '-protocol_whitelist', 'pipe', 'pipe:1'], Buffer.alloc(0))).toThrow()
+  })
+})
+
+describe('ffmpeg for real (local, no network)', () => {
+  test('TTS PCM becomes valid Ogg Opus', async () => {
+    const rate = 24000
+    const pcm = Buffer.alloc(rate * 2)  // 1 s
+    for (let i = 0; i < rate; i++) pcm.writeInt16LE(Math.round(Math.sin(i / 10) * 8000), i * 2)
+    const t = transcode(FFMPEG, ttsArgs(rate), pcm)
+    const out = await collect(t.stdout)
+    await t.done
+    const pages = parseOggPages(out)
+    expect(pages[0]!.packets[0]!.subarray(0, 8).toString('ascii')).toBe('OpusHead')
+    expect(pages.every(p => p.crcOk)).toBe(true)
+  })
+
+  test('a piped file plays', async () => {
+    const wav = join(dir, 'tone.wav')
+    spawnSync(FFMPEG, ['-v', 'error', '-f', 'lavfi', '-i', 'sine=duration=1', '-y', wav])
+    const ok = transcode(FFMPEG, playArgs(1), readFileSync(wav))
+    expect((await collect(ok.stdout)).length).toBeGreaterThan(100)
+    await ok.done
+  })
+
+  test('a piped input that makes a demuxer open another URL is refused BY OUR WHITELIST', async () => {
+    // An SDP description makes the demuxer open rtp:// sockets of the input's choosing. HONEST LIMIT:
+    // ffmpeg 7.0.2 already restricts nested opens from a pipe to "crypto,data" on its own (and refuses
+    // HLS/concat from a pipe for other reasons), so on THIS build the outcome is the same without our
+    // flag. What this asserts is that our flag is the whitelist in force — the refusal names 'pipe', not
+    // ffmpeg's default — so the guard still holds on a build whose defaults are looser.
+    const sdp = Buffer.from('v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=x\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 47123 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n')
+    const args = playArgs(1).map(x => (x === 'error' ? 'info' : x))  // keep the protocol message in stderr
+    const r = spawnSync(FFMPEG, args, { input: sdp, encoding: 'utf8', timeout: 10_000 })
+    expect(r.stdout.length).toBe(0)
+    expect(r.stderr).toContain("Protocol 'rtp' not on whitelist 'pipe'")
+  })
+
+  test('the -t cap holds on a pipe: a long input is cut at MAX_PLAY_SECONDS', () => {
+    // Checked on the argument list the real transcode uses, run on a 2 s cap variant so the test is quick.
+    const args = playArgs(1).map((x, i, a) => (a[i - 1] === '-t' ? '2' : x))
+    const long = spawnSync(FFMPEG, ['-v', 'error', '-f', 'lavfi', '-i', 'sine=duration=5', '-f', 'wav', 'pipe:1'], { maxBuffer: 10 * 1024 * 1024 })
+    const r = spawnSync(FFMPEG, args, { input: long.stdout, maxBuffer: 10 * 1024 * 1024 })
+    expect(r.status).toBe(0)
+    const f = join(dir, 'cut.ogg')
+    writeFileSync(f, r.stdout)
+    const probe = spawnSync(process.env.DISCORD_VOICE_FFPROBE ?? 'ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', f], { encoding: 'utf8' })
+    expect(Number(probe.stdout.trim())).toBeLessThan(2.1)
+  })
+})

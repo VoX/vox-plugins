@@ -1228,7 +1228,15 @@ export function resolvePermissionReply(
 
 // ── /access slash-command mutations (pure; operate on access.json groups OR guilds — same policy
 // shape, so a server-wide grant reuses these with the guild id as the key) ──
-export type GroupPolicyLike = { requireMention: boolean; allowFrom: string[] }
+export type GroupPolicyLike = {
+  requireMention: boolean
+  allowFrom: string[]
+  /**
+   * Voice-channel settings (voice/access.ts parses them). Only read when the bot runs with DISCORD_VOICE=1;
+   * kept opaque here so the text gate never depends on the voice module. grantGroup's spread preserves it.
+   */
+  voice?: Record<string, unknown>
+}
 
 // Merge-grant: enable (or update) a guild channel, preserving any existing
 // allowFrom restriction. Idempotent — re-granting just updates requireMention.
@@ -1243,6 +1251,12 @@ export function removeGroup(groups: Record<string, GroupPolicyLike>, channelId: 
   if (!(channelId in groups)) return false
   delete groups[channelId]
   return true
+}
+
+// /access voice:<bool> (only offered when DISCORD_VOICE=1): turn voice on or off for an entry, keeping every
+// other voice field (names, mirror, qaAudio...) and the text policy. voice/access.ts reads the object.
+export function setGroupVoice(policy: GroupPolicyLike, enabled: boolean): void {
+  policy.voice = { ...(policy.voice ?? {}), enabled }
 }
 
 // ── access.json schema ──
