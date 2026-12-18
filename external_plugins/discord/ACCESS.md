@@ -118,13 +118,14 @@ is turned on per channel or per server with a `voice` object on the same `groups
     "allowFrom": [],                  // ALSO whose speech is handled; empty = everyone in the call
     "voice": {
       "enabled": true,                // must be exactly true
-      "names": ["tinyclaw", "tiny claw"],  // EXTRA spoken names; the bot's own username, display name and server
-                                           // nickname always count too, and ALL of them go into the transcriber's hint
+      "names": ["tinyclaw", "tiny claw"],  // EXTRA spoken names; the bot's own username and display name always
+                                           // count too (NOT its server nickname), and ALL go into the transcriber's
+                                           // hint. Names under 4 letters, over 3 words or common words are ignored
       "deliver": "addressed",         // "addressed" = listen; "off" = speak only, never listen
       "bargeIn": "answered",          // the person being answered can interrupt; "off" = nobody
       "mirror": true,                 // post what the bot says into the channel's text chat
       "announce": false,              // also SPEAK the notice (it is always posted as text)
-      "qa": true,                     // write the QA log for this channel
+      "qa": true,                     // write the QA log for this channel; false = session health and errors only
       "qaAudio": false,               // keep each utterance's audio for DISCORD_VOICE_QA_AUDIO_DAYS (default 7)
       "context": false                // not built (decision: off); true is ignored with a log line
     }
@@ -140,6 +141,11 @@ is turned on per channel or per server with a `voice` object on the same `groups
   the server entry, keeping every other voice field. The option exists only on a voice-enabled bot. `list` shows
   `voice: on`. Removing the grant removes voice with it.
 - **Who may make the bot join** is not in this file: the assistant decides that under its own trust rules.
+- **Changes reach a live session within 10 s, and never record more than the notice said.** Turning `deliver` to
+  `"off"`, `qa` or `qaAudio` off, or removing voice, applies at once; turning listening, `qa` or `qaAudio` ON posts a
+  new notice first and applies only once it is up.
+- **`allowFrom` excludes a speaker without hiding that they spoke**: the QA log records an untranscribed utterance
+  with `dropped:excluded`.
 - **Opt-out is per person and global:** `/voice optout` (anyone, about themselves), stored in the QA dir.
 
 ## Mention detection

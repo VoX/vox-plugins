@@ -8,7 +8,8 @@ also I want you to build in some quality assurance data collection, like for exa
 that can be later reviewed to ensure the bot is recieving and responding appropriately."
 
 Status: **implemented on branch `feat/voice-channels` (Phases 1-3, not rolled out); Phase 0 run live under Bun
-2026-12-18.** §12 lists what changed while building it. Originally written against `external_plugins/discord/` at `6c5ba80` (plugin `0.8.10`,
+2026-12-18; review 3 (five reviews) fixed on the branch.** §12 lists what changed while building it, §13 what
+changed after review 3. Originally written against `external_plugins/discord/` at `6c5ba80` (plugin `0.8.10`,
 package `0.2.11`). Library facts are from `@discordjs/voice 0.19.2` / `prism-media 1.3.5` / `discord.js` source,
 installed for inspection only.
 
@@ -547,7 +548,45 @@ version bump through the standing rollout (edit in `~/projects/vox-plugins`, nev
 - **Rejoin "< 10 min old"** is read as "the connection was alive < 10 min ago" (`alive_at`, refreshed every tick).
 - **Voice tools take an optional `guild_id`**, needed only when in voice in more than one server.
 - **The mirror** posts the words without the performance tags.
-- **`voice.names` is ADDED to the bot's own names** (username, display name, server nickname, and their splits) rather
-  than replacing them, and the STT name hint lists every one of them. A clip of "testclaw" under a hint naming only
-  "tinyclaw" came back as "this one", worse than no hint ("Test one") — measured by the parent.
+- **`voice.names` is ADDED to the bot's own names** (username, display name, and their splits) rather than replacing
+  them, and the STT name hint lists every one of them. A clip of "testclaw" under a hint naming only "tinyclaw" came
+  back as "this one", worse than no hint ("Test one") — measured by the parent. (The server nickname was in this list
+  until review 3; see §13.)
+
+## 13. What changed after review 3 (five reviews, 2026-12-18)
+
+Every blocker and major was fixed with a test that fails before the fix (`voice/review.test.ts` holds most of them,
+named after the finding). In short:
+- **Playback cannot wedge.** ffmpeg ends its stdin when the input dies and is killed stdin-end → SIGTERM → SIGKILL;
+  a URL is downloaded in full when its turn comes (60 s deadline), never held open in the queue; a watchdog skips an
+  item that does not start in 15 s or stalls 10 s (not counting a deliberate pause). The player tolerates 5 s of
+  missed frames (`maxMissedFrames` 250, was the default 100 ms), so a streamed answer survives a network gap.
+- **Consent is what the notice said.** Only a listening notice counts as having been told; the session snapshots
+  listening / `qa` / `qaAudio` at the notice and widens any of them only after a new notice; narrowing applies at once.
+  `voice.qa: false` keeps session health and errors only. Notices are refreshed before 24 h; a speaker without one is
+  re-noticed and logged `dropped:no_notice`; an `allowFrom`-excluded speaker is logged `dropped:excluded`.
+- **Leaving is final.** Speech open, held or in STT at a leave or revocation is `dropped:left`, never delivered;
+  opt-out drops planner-held fragments too. A moderator move is caught (the bot's own voiceStateUpdate and the
+  library's `joinConfig.channelId`) and the bot leaves rather than listen in an un-noticed channel. A connection stuck
+  outside Ready for 60 s is given up. An `in_reply_to` whose channel is not a current session is refused.
+- **Names.** The server nickname is no longer a name; every name is validated (≥ 4 letters, ≤ 3 words, not a common
+  word) in the session, the matcher and the STT hint. One speaker may use at most 40% of the daily cap.
+- **The follow-up window comes only from spoken answers**, and "the last person who addressed the bot" expires after 60 s.
+- **QA log.** Every record about a person carries `user_id` and `channel`; `/voice forget` streams the log without
+  blocking, scrubs the person's id from records that stay, and deletes saved reports; reports are pruned with the log;
+  a torn last line no longer swallows the next record; a refused tool call leaves an `error` record; responses record
+  `to_user_id` and whether a text reply quoted a real message (then nothing is inferred).
+- **Report.** Record ids on every timeline line, `⚑[n]` marks, `--flagged` / `--addressed` / `--tz` / `--bot`, a
+  missing log is an error, three new flags (addressed but not delivered, answered the wrong person, never audible / cut
+  short), flag 3 can fire on short utterances, latency from the last audio packet with a per-answer breakdown, in-flight
+  utterances are not invariant violations, the redaction hash is salted.
+- **Gemini.** Refusals and truncation are errors, not silence; temperature dropped; transcripts capped; audio only from
+  `*.delta` events; an SSE error event cancels the reader and aborts the request; our own abort is not logged as a failure.
+- **TTS chunking** never alters words (decimals, versions, URLs, "e.g.", ellipses) and never cuts inside a tag.
+- **Ogg** granules come from each packet's TOC (60 ms packets were counted as 20 ms).
+- **Flag off.** The start command survives a failed `bun install`; the instructions are gated on the runtime having
+  started; `voice/flagoff.test.ts` runs the base commit and this tree side by side with the flag off and compares tools,
+  instructions, stderr, files created and modules opened. `voice.json` lives in the QA dir, outside any git work tree.
+- **Spike.** Results go to `~/.local/state/claude-voice/spike/` (refused inside a git work tree); `--expect-bot-id` is
+  required; step 2 plays streamed TTS through a player configured like the plugin's.
 
