@@ -5,11 +5,9 @@
  */
 import { test, expect, describe, afterAll } from 'bun:test'
 import { rmSync } from 'fs'
-import { join } from 'path'
-import { spawnSync } from 'child_process'
 import { makeHarness, flush, A, B, VC, type Harness } from './fakes.test-helper'
 import { loadVoiceLib } from './adapter'
-import { transcode, ttsArgs } from './ffmpeg'
+import { loadOpus } from './opus'
 import { VoiceGate, pcmDb } from './vad'
 
 const dirs: string[] = []
@@ -99,38 +97,6 @@ describe('an open mic that never stops sending', () => {
   })
 })
 
-describe('barge-in needs speech, not packets', () => {
-  async function playing(): Promise<Harness> {
-    const x = await joined()
-    x.gem.stt.push('tinyclaw play a song')
-    await send(x, A, LOUD, 1000); await send(x, A, QUIET, 3000)
-    const wav = join(x.config.mediaRoots[0]!, 'song.wav')
-    spawnSync(x.config.ffmpegPath, ['-v', 'error', '-f', 'lavfi', '-i', 'sine=duration=1', '-y', wav])
-    expect(x.discord.notifications.length).toBeGreaterThan(0)
-    await x.rt.callTool('voice_play', { path: wav, in_reply_to: x.discord.notifications.at(-1)!.meta.message_id })
-    await flush(); x.lib.player.startPlaying()
-    return x
-  }
-  test('silent packets do not pause the song; speech does; it resumes 1.5 s after they stop TALKING', async () => {
-    const x = await playing()
-    await send(x, A, QUIET, 1000)
-    expect(x.lib.player.pauses).toBe(0)
-    await send(x, A, LOUD, 500)
-    expect(x.lib.player.pauses).toBe(1)
-    await send(x, A, QUIET, 1400)
-    expect(x.lib.player.unpauses).toBe(0)
-    await send(x, A, QUIET, 200)                                    // the mic is still open
-    expect(x.lib.player.unpauses).toBe(1)
-  })
-  test('a short pause between words does not resume it', async () => {
-    const x = await playing()
-    await send(x, A, LOUD, 500)
-    for (let i = 0; i < 4; i++) { await send(x, A, QUIET, 600); await send(x, A, LOUD, 400) }
-    expect(x.lib.player.pauses).toBe(1)
-    expect(x.lib.player.unpauses).toBe(0)
-  })
-})
-
 describe('the gate', () => {
   test('pcmDb: full scale ~0, digital silence -96, empty -96', () => {
     expect(pcmDb(new Int16Array(960).fill(32767))).toBeCloseTo(0, 1)
@@ -144,19 +110,17 @@ describe('the gate', () => {
     expect(g.push(-47)).toBe(false)
     expect(g.push(-32)).toBe(true)
   })
-  test('the real decoder (opusscript): a tone is loud, silence is not', async () => {
+  test('the real decoder: a tone is loud, silence is not', async () => {
     const lib = await loadVoiceLib()
-    const V = await import('@discordjs/voice')
     const level = async (amp: number) => {
-      const pcm = Buffer.alloc(24000 * 2)
-      for (let i = 0; i < 24000; i++) pcm.writeInt16LE(Math.round(Math.sin(i / 8) * amp), i * 2)
-      const tc = transcode(process.env.DISCORD_VOICE_FFMPEG ?? 'ffmpeg', ttsArgs(24000), pcm)
-      const res = V.createAudioResource(tc.stdout, { inputType: V.StreamType.OggOpus })
+      const pcm = Buffer.alloc(48000 * 2)
+      for (let i = 0; i < 48000; i++) pcm.writeInt16LE(Math.round(Math.sin(i / 8) * amp), i * 2)
+      const enc = (await loadOpus()).createEncoder(1, 64_000)
       const d = lib.createDecoder()!
       expect(d).not.toBeNull()
       const dbs: number[] = []
-      for await (const p of res.playStream) dbs.push(pcmDb(d.decode(p as Buffer)))
-      await tc.done; d.close()
+      for (let f = 0; f < 50; f++) dbs.push(pcmDb(d.decode(enc.encode(pcm.subarray(f * 1920, (f + 1) * 1920)))))
+      enc.close(); d.close()
       return dbs.sort((a, b) => a - b)[Math.floor(dbs.length / 2)]!
     }
     expect(await level(6000)).toBeGreaterThan(-30)

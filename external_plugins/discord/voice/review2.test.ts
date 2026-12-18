@@ -51,12 +51,11 @@ function stallingTts(audioMs: number) {
 }
 
 describe('major 1: the follow-up window opens when the answer PLAYS, one window per person', () => {
-  test('an answer queued behind a song does not make the asker\'s chatter "addressed" while it waits (fable1 X3, fable2 P4)', async () => {
+  test('an answer queued behind another answer does not make the asker\'s chatter "addressed" while it waits (fable1 X3, fable2 P4)', async () => {
     const x = await joined()
-    const wav = wavIn(x, 'song.wav', 5)
-    await say(x, B, 50, 'tinyclaw play a song')
+    await say(x, B, 50, 'tinyclaw tell us a story')
     await x.clock.advance(2000)
-    await x.rt.callTool('voice_play', { path: wav, in_reply_to: delivered(x)[0]!.meta.message_id })
+    await x.rt.callTool('voice_speak', { text: 'once upon a time.', in_reply_to: delivered(x)[0]!.meta.message_id })
     await flush(); x.lib.player.startPlaying()
     await x.clock.advance(3000)
     await say(x, A, 50, 'tinyclaw what time is it')
@@ -65,11 +64,11 @@ describe('major 1: the follow-up window opens when the answer PLAYS, one window 
     const r = await x.rt.callTool('voice_speak', { text: 'it is four.', to_user_id: A, in_reply_to: q.meta.message_id })
     expect(r).toContain('1 item ahead of it')
     for (const t of ['did you see the game last night', 'bob pass me the chips', 'anyway what are we doing saturday']) {
-      x.lib.player.played += 6000                           // the song is making progress (the fake player's clock)
+      x.lib.player.played += 6000                           // the story is making progress (the fake player's clock)
       await x.clock.advance(4000); await say(x, A, 50, t); await x.clock.advance(2000)
     }
     expect(delivered(x).filter(d => d.meta.user_id === A).length).toBe(1)
-    // The song ends, the answer plays and ends: NOW A's "and tomorrow?" is a follow-up.
+    // The story ends, the answer plays and ends: NOW A's "and tomorrow?" is a follow-up.
     x.lib.player.finishPlaying(30_000); await flush(); await flush()
     x.lib.player.startPlaying(); x.lib.player.finishPlaying(900); await flush()
     await say(x, A, 50, 'and tomorrow')
@@ -301,7 +300,7 @@ describe('minors', () => {
     const x = await joined()
     const wav = wavIn(x)
     await x.rt.callTool('voice_play', { path: wav })
-    await flush(); x.lib.player.startPlaying(); x.lib.player.finishPlaying(0); await flush()
+    await flush(); x.lib.sounds.startPlaying(); x.lib.sounds.finishPlaying(0); await flush()
     expect(x.kinds('error').some(e => String(e.code).includes('nothing played'))).toBe(true)
     const pb = x.kinds('playback')[0]!
     expect(pb.interrupted_by).toBe('nothing_played')
@@ -314,10 +313,10 @@ describe('minors', () => {
     const m4a = join(x.dir, 'media', 'memo.m4a')
     spawnSync(x.config.ffmpegPath, ['-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=20', '-c:a', 'aac', '-b:a', '128k', '-y', m4a])
     let bytes = 0
-    const play0 = x.lib.player.play.bind(x.lib.player)
+    const play0 = x.lib.sounds.play.bind(x.lib.sounds)
     let ended!: () => void
     const done = new Promise<void>(r => { ended = r })
-    x.lib.player.play = (ogg: any) => { ogg.on('data', (d: Buffer) => { bytes += d.length }); ogg.on('end', () => ended()); return play0(ogg) }
+    x.lib.sounds.play = (ogg: any) => { ogg.on('data', (d: Buffer) => { bytes += d.length }); ogg.on('end', () => ended()); return play0(ogg) }
     await x.rt.callTool('voice_play', { path: m4a })
     await done
     expect(bytes).toBeGreaterThan(100_000)

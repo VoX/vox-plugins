@@ -4,7 +4,6 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { spawnSync } from 'child_process'
 import { playArgs, ttsArgs, clampVolume, transcode, MAX_PLAY_SECONDS } from './ffmpeg'
-import { parseOggPages } from './ogg'
 import { loadVoiceConfig } from './config'
 
 const FFMPEG = process.env.DISCORD_VOICE_FFMPEG ?? 'ffmpeg'
@@ -30,7 +29,7 @@ describe('ffmpeg arguments', () => {
     expect(a[a.indexOf('-t') + 1]).toBe(String(MAX_PLAY_SECONDS))
     expect(a).toContain('volume=0.50')
     expect(a.at(-1)).toBe('pipe:1')
-    expect(a[a.indexOf('-f', a.indexOf('-i')) + 1]).toBe('ogg')
+    expect(a.slice(a.indexOf('-c:a'))).toEqual(['-c:a', 'pcm_s16le', '-ar', '48000', '-ac', '2', '-flush_packets', '1', '-f', 's16le', 'pipe:1'])   // what the mixer takes
   })
   test('tts: raw s16le mono at the given rate, from stdin', () => {
     const a = ttsArgs(24000)
@@ -52,16 +51,18 @@ describe('ffmpeg arguments', () => {
 })
 
 describe('ffmpeg for real (local, no network)', () => {
-  test('TTS PCM becomes valid Ogg Opus', async () => {
+  test('TTS PCM becomes 48 kHz stereo PCM, the same length', async () => {
     const rate = 24000
     const pcm = Buffer.alloc(rate * 2)  // 1 s
     for (let i = 0; i < rate; i++) pcm.writeInt16LE(Math.round(Math.sin(i / 10) * 8000), i * 2)
     const t = transcode(FFMPEG, ttsArgs(rate), pcm)
     const out = await collect(t.stdout)
     await t.done
-    const pages = parseOggPages(out)
-    expect(pages[0]!.packets[0]!.subarray(0, 8).toString('ascii')).toBe('OpusHead')
-    expect(pages.every(p => p.crcOk)).toBe(true)
+    expect(Math.abs(out.length / 4 / 48_000 - 1)).toBeLessThan(0.01)
+    let diff = 0, peak = 0
+    for (let i = 0; i + 3 < out.length; i += 4) { diff = Math.max(diff, Math.abs(out.readInt16LE(i) - out.readInt16LE(i + 2))); peak = Math.max(peak, out.readInt16LE(i)) }
+    expect(diff).toBeLessThan(4)                              // left = right
+    expect(peak / 8000).toBeCloseTo(0.71, 1)                  // ffmpeg's mono to stereo is 3 dB down, as it always was
   })
 
   test('the TTS volume halves the level; DISCORD_VOICE_TTS_VOLUME sets it, 0-2, 1 by default', async () => {
@@ -69,8 +70,7 @@ describe('ffmpeg for real (local, no network)', () => {
     for (let i = 0; i < rate; i++) pcm.writeInt16LE(Math.round(Math.sin(i / 10) * 8000), i * 2)
     const peak = async (v: number) => {
       const t = transcode(FFMPEG, ttsArgs(rate, v), pcm)
-      const ogg = await collect(t.stdout); await t.done
-      const d = spawnSync(FFMPEG, ['-v', 'error', '-i', 'pipe:0', '-f', 's16le', '-ac', '1', 'pipe:1'], { input: ogg, maxBuffer: 1 << 26 }).stdout
+      const d = await collect(t.stdout); await t.done
       let m = 0; for (let i = d.length >> 2; i + 1 < (d.length * 3) >> 2; i += 2) m = Math.max(m, Math.abs(d.readInt16LE(i & ~1)))
       return m
     }
@@ -86,8 +86,8 @@ describe('ffmpeg for real (local, no network)', () => {
     for (let i = 0; i < rate * 2; i++) pcm.writeInt16LE(Math.round(Math.sin(i * 2 * Math.PI * 440 / rate) * 8000), i * 2)
     const run = async (v: number) => {
       const t = transcode(FFMPEG, ttsArgs(rate, 1, v), pcm)
-      const ogg = await collect(t.stdout); await t.done
-      const d = spawnSync(FFMPEG, ['-v', 'error', '-i', 'pipe:0', '-f', 's16le', '-ar', '24000', '-ac', '1', 'pipe:1'], { input: ogg, maxBuffer: 1 << 26 }).stdout
+      const out = await collect(t.stdout); await t.done
+      const d = spawnSync(FFMPEG, ['-v', 'error', '-f', 's16le', '-ar', '48000', '-ac', '2', '-i', 'pipe:0', '-f', 's16le', '-ar', '24000', '-ac', '1', 'pipe:1'], { input: out, maxBuffer: 1 << 26 }).stdout
       let up = 0; for (let i = 12000; i < 24000; i++) if (d.readInt16LE(i * 2 - 2) < 0 && d.readInt16LE(i * 2) >= 0) up++
       return { s: d.length / 2 / 24000, hz: up * 2 }
     }
@@ -125,17 +125,13 @@ describe('ffmpeg for real (local, no network)', () => {
     expect(r.stderr).toContain("Protocol 'rtp' not on whitelist 'pipe'")
   })
 
-  test('STREAMED TTS: PCM fed in real time comes out as Ogg audio pages within ~1 s, not at end of input', async () => {
+  test('STREAMED TTS: PCM fed in real time comes out within ~1 s, not at end of input', async () => {
     const { PassThrough } = await import('stream')
     const input = new PassThrough()
     const t = transcode(FFMPEG, ttsArgs(24000), input)
     const t0 = Date.now()
     let firstAudioAt = -1
-    t.stdout.on('data', (d: Buffer) => {
-      for (let i = d.indexOf('OggS'); i >= 0 && i + 14 <= d.length; i = d.indexOf('OggS', i + 1)) {
-        if (d.readBigUInt64LE(i + 6) > 0n && firstAudioAt < 0) firstAudioAt = Date.now() - t0
-      }
-    })
+    t.stdout.on('data', () => { if (firstAudioAt < 0) firstAudioAt = Date.now() - t0 })
     const chunk = Buffer.alloc(24000 * 2 / 10)   // 100 ms of PCM
     for (let i = 0; i < 25 && firstAudioAt < 0; i++) { input.write(chunk); await new Promise(r => setTimeout(r, 100)) }
     input.end()
@@ -237,9 +233,6 @@ describe('ffmpeg for real (local, no network)', () => {
     const long = spawnSync(FFMPEG, ['-v', 'error', '-f', 'lavfi', '-i', 'sine=duration=5', '-f', 'wav', 'pipe:1'], { maxBuffer: 10 * 1024 * 1024 })
     const r = spawnSync(FFMPEG, args, { input: long.stdout, maxBuffer: 10 * 1024 * 1024 })
     expect(r.status).toBe(0)
-    const f = join(dir, 'cut.ogg')
-    writeFileSync(f, r.stdout)
-    const probe = spawnSync(process.env.DISCORD_VOICE_FFPROBE ?? 'ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', f], { encoding: 'utf8' })
-    expect(Number(probe.stdout.trim())).toBeLessThan(2.1)
+    expect(r.stdout.length / 4 / 48_000).toBeCloseTo(2, 1)
   })
 })

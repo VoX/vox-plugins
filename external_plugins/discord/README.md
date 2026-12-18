@@ -129,22 +129,26 @@ reviewed decisions and the Phase 0 results are in [PLAN-voice-channels.md](./PLA
 | --- | --- |
 | `voice_join` | Join a voice channel (not stage). Needs voice enabled for it in `access.json` and the bot's View Channel, Connect, Speak and Send Messages there; missing ones are named. Posts the notice in the channel's text chat **before** it listens, and leaves if the notice cannot be posted. One connection per server. |
 | `voice_leave` | Leave (optional `guild_id`). |
-| `voice_status` | Connections, who is present, listening mode, playing/queued, latencies, recent errors, minutes transcribed today. |
-| `voice_speak` | Say something (Gemini TTS, streamed). `text` ≤ 2000 chars with `<sigh>`/`<short pause>`-style tags and CAPS for stress; `style` = one short phrase; `to_user_id`, `in_reply_to`, `interrupt`. Mirrors the words into the text chat. An `in_reply_to` from a channel the bot has since left is refused, never spoken elsewhere. |
-| `voice_play` | Play a file under the voice media roots, or an https URL (public address at connect time, https-only redirects, ≤ 25 MB, downloaded in full when its turn comes, 60 s deadline). `volume` 0-2, capped at 10 minutes. A queued item that does not start in 15 s or stalls for 10 s is skipped. |
-| `voice_stop` | Stop and clear the queue. |
+| `voice_status` | Connections, who is present, listening mode, what it is saying and playing, latencies, recent errors, minutes transcribed today. |
+| `voice_speak` | Say something (Gemini TTS, streamed). `text` ≤ 2000 chars with `<sigh>`/`<short pause>`-style tags and CAPS for stress; `style` = one short phrase; `to_user_id`, `in_reply_to`, `interrupt` (drops what it is still saying). Mirrors the words into the text chat. An `in_reply_to` from a channel the bot has since left is refused, never spoken elsewhere. |
+| `voice_play` | Play a file under the voice media roots, or an https URL (public address at connect time, https-only redirects, ≤ 25 MB, downloaded in full when its turn comes, 60 s deadline). `volume` 0-2, capped at 10 minutes. It plays under the bot's voice; sounds queue one after another, and `interrupt` replaces the one playing. A queued item that does not start in 15 s or stalls for 10 s is skipped. |
+| `voice_stop` | Stop and clear the queue: `what` is `speech`, `sounds` or `all` (default). |
+
+**Two tracks.** What the bot says and what it plays are mixed into one stream (`voice/mixer.ts`), so it talks over a sound
+and each starts, queues and stops on its own. People talking never pause a sound: whoever does not want it can turn the
+bot down in Discord, or ask. Mixing costs the bot's process about 0.3 ms per 20 ms while something plays.
 
 **Listening.** Speech is captured per speaker, cut at 1.5 s of silence, transcribed (Gemini, with the bot's names as
 a hint, and up to 40 names of people who may be mentioned: who is in the channel, then people the bot knows from chat who
 are in that server; never someone who opted out) and delivered to the assistant only when it names the bot (`voice.names` plus the bot's username and display
 name — not its server nickname; names under 4 letters or common words are ignored; with no usable name at all the
 bot joins speak-only and says why) or comes from someone it just answered aloud, from the moment that answer is heard
-until 30 s after it ends (an answer still queued, or a `voice_play` song, opens no window). Back-to-back speech from
+until 30 s after it ends (an answer still queued, or a `voice_play` sound, opens no window). Back-to-back speech from
 one person is merged, but a group goes out once the fragment that named the bot is 5 s old, or at 6 fragments or 600
 characters, so a question is not held while its asker keeps talking to others. Speech that is mostly the bot's own
 words, heard while it speaks or within 1.5 s after, is its echo through someone's open mic and is dropped. Delivered messages carry `voice="1"` and a `v-…`
 message id; `react`/`edit_message`/`pin`/delete/download refuse a `v-` id, and `reply` with `reply_to: v-…` sends
-without a quote. Bots and opted-out people are never transcribed. The person being answered can interrupt (0.4 s).
+without a quote. Bots and opted-out people are never transcribed. The person being answered can stop what the bot says by talking over it (`DISCORD_VOICE_BARGE_MS`).
 One speaker can use at most 40% of the daily cap. The join notice pings everyone already in the call. What a notice
 promised is what happens: turning on listening, logging (`voice.qa`) or audio (`voice.qaAudio`) mid-session takes
 effect only after a new notice says so, and someone told under narrower terms gets a new notice before they are
@@ -398,6 +402,15 @@ portal; if Discord refuses, the error says so and a prefix `query` works
 without it.
 
 ## Changelog
+
+### 0.9.9 (2026-12-18): talking over sounds
+
+- Speech and sounds are two tracks, mixed: `voice_speak` no longer waits for a `voice_play` to end. `voice_stop` takes
+  `what` (`speech`, `sounds`, `all`), and `interrupt` replaces only its own track.
+- A sound no longer pauses when the person who asked for it talks.
+- Fixed: with two or more people talking at once, the level meter's Opus decoders overwrote each other's memory (a bug in
+  opusscript's wrapper) and could stop working until a restart, after which every open mic counted as speech.
+  `voice/opus.ts` now does that part itself.
 
 ### 0.9.5 (2026-12-18): dropped connections
 

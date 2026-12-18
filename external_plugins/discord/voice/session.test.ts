@@ -29,6 +29,13 @@ async function joined(env: Record<string, string> = {}): Promise<Harness> {
   return x
 }
 
+/** A one-second sound in the harness's media root. */
+function song(x: Harness): string {
+  const wav = join(x.config.mediaRoots[0]!, 'song.wav')
+  if (!existsSync(wav)) spawnSync(x.config.ffmpegPath, ['-v', 'error', '-f', 'lavfi', '-i', 'sine=duration=1', '-y', wav])
+  return wav
+}
+
 describe('joining', () => {
   test('refusals: not enabled, missing permissions, stage, not a voice channel, unknown', async () => {
     const x = h()
@@ -498,7 +505,7 @@ describe('speaking, linking, barge-in', () => {
     await flush()
     const pb = x.kinds('playback')[0]!
     expect(pb.interrupted_by).toBe(A)
-    expect(x.rt.status()).toContain('queued: 0')
+    expect(x.rt.status()).toContain('saying: (nothing); playing')
   })
 
   test('talked over: it keeps talking until they have spoken over it for 4 s; a pause over a second starts that again', async () => {
@@ -536,23 +543,68 @@ describe('speaking, linking, barge-in', () => {
     expect([ms(), ms('2500'), ms('10'), ms('999999'), ms('abc')]).toEqual([4000, 2500, ms('400'), ms('60000'), 4000])
   })
 
-  test('barge-in on music pauses, and resumes after 1.5 s of their silence', async () => {
+  test('talking never pauses or stops a sound: not its requester, not for 10 s', async () => {
     const x = await joined()
-    const wav = join(x.config.mediaRoots[0]!, 'song.wav')
-    spawnSync(x.config.ffmpegPath, ['-v', 'error', '-f', 'lavfi', '-i', 'sine=duration=1', '-y', wav])
-    x.lib.conn.talk(A, 0)
     await say(x, A, 50, 'tinyclaw play a song')
     await x.clock.advance(2000)
-    await x.rt.callTool('voice_play', { path: wav, in_reply_to: x.discord.notifications[0]!.meta.message_id })
+    await x.rt.callTool('voice_play', { path: song(x), in_reply_to: x.discord.notifications[0]!.meta.message_id })
     await flush()
+    x.lib.sounds.startPlaying()
+    for (let i = 0; i < 500; i++) { x.lib.conn.packet(A); x.lib.sounds.played += 20; await x.clock.advance(20) }
+    expect(x.lib.sounds.status()).toBe('playing')
+    expect(x.lib.sounds.stops).toBe(0)
+  })
+
+  test('speech does not wait for a sound: both play, each on its own track', async () => {
+    const x = await joined()
+    expect(await x.rt.callTool('voice_play', { path: song(x) })).toStartWith('playing song.wav')
+    await flush(); x.lib.sounds.startPlaying()
+    expect(await x.rt.callTool('voice_speak', { text: 'over the music.', to_user_id: A })).not.toContain('ahead')
+    await flush(); x.lib.player.startPlaying()
+    expect(x.rt.status()).toContain('saying: tts 1/1; playing: song.wav')
+    // talking over the bot for long enough stops what it SAYS, and the music goes on
+    for (let i = 0; i < 250; i++) { x.lib.conn.packet(A); x.lib.sounds.played += 20; x.lib.player.played += 20; await x.clock.advance(20) }
+    expect([x.lib.player.status(), x.lib.sounds.status()]).toEqual(['idle', 'playing'])
+    expect(await x.rt.callTool('voice_play', { path: song(x) })).toContain('1 ahead of it')
+    expect(x.rt.status()).toContain('saying: (nothing); playing: song.wav (+1 queued)')
+  })
+
+  test('voice_stop what: speech, sounds, or both; interrupt replaces only its own track', async () => {
+    const x = await joined()
+    const both = async () => {
+      await x.rt.callTool('voice_play', { path: song(x) }); await x.rt.callTool('voice_speak', { text: 'hello.' })
+      await flush(); x.lib.sounds.startPlaying(); x.lib.player.startPlaying()
+    }
+    const now = () => [x.lib.player.status(), x.lib.sounds.status()]
+    await both()
+    expect(await x.rt.callTool('voice_stop', { what: 'sounds' })).toBe('stopped sounds; cleared 0')
+    expect(now()).toEqual(['playing', 'idle'])
+    expect(await x.rt.callTool('voice_stop', { what: 'speech' })).toBe('stopped speech; cleared 0')
+    expect(now()).toEqual(['idle', 'idle'])
+    await both()
+    await x.rt.callTool('voice_speak', { text: 'no, this.', interrupt: true }); await flush()
+    expect(now()).toEqual(['buffering', 'playing'])
     x.lib.player.startPlaying()
-    x.lib.conn.talk(A, 20)
-    expect(x.lib.player.pauses).toBe(1)
-    x.lib.conn.silence(A, false)
-    await x.clock.advance(1499)
-    expect(x.lib.player.unpauses).toBe(0)
-    await x.clock.advance(2)
-    expect(x.lib.player.unpauses).toBe(1)
+    await x.rt.callTool('voice_play', { path: song(x), interrupt: true }); await flush()
+    expect(now()).toEqual(['playing', 'buffering'])
+    expect(await x.rt.callTool('voice_stop', {})).toBe('stopped; cleared 0')
+    expect(now()).toEqual(['idle', 'idle'])
+    await expect(x.rt.callTool('voice_stop', { what: 'music' })).rejects.toThrow('what must be')
+  })
+
+  test('voice_stop sounds while an answer is being prepared does not drop the answer', async () => {
+    const x = await joined()
+    const p = x.rt.callTool('voice_speak', { text: 'still coming.' })
+    await x.rt.callTool('voice_stop', { what: 'sounds' })
+    expect(await p).toContain('queued 1 chunk')
+    await flush()
+    expect(x.lib.player.plays.length).toBe(1)
+  })
+
+  test('leaving closes the mixer', async () => {
+    const x = await joined()
+    await x.rt.callTool('voice_leave', {})
+    expect(x.lib.mixers.at(-1)!.closed).toBe(true)
   })
 
   test('voice_play path guard: outside the media roots or in the state dir is refused before anything plays', async () => {
@@ -562,7 +614,7 @@ describe('speaking, linking, barge-in', () => {
     await expect(x.rt.callTool('voice_play', { path: outside })).rejects.toThrow('outside the voice media roots')
     await expect(x.rt.callTool('voice_play', { url: 'http://example.com/a.mp3' })).rejects.toThrow('only https')
     await expect(x.rt.callTool('voice_play', { path: outside, url: 'https://x' })).rejects.toThrow('exactly one')
-    expect(x.lib.player.plays.length).toBe(0)
+    expect(x.lib.sounds.plays.length).toBe(0)
   })
 
   test('voice_stop clears the queue; interrupt:true replaces what is playing', async () => {
@@ -584,7 +636,7 @@ describe('speaking, linking, barge-in', () => {
     await flush()
     expect(x.lib.player.stops).toBe(2)
     expect(x.kinds('playback').at(-1)!.interrupted_by).toBe('interrupt')
-    expect(x.rt.status()).toContain('playing: tts: tts 1/1')
+    expect(x.rt.status()).toContain('saying: tts 1/1')
   })
 })
 

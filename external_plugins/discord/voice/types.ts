@@ -1,7 +1,7 @@
 /**
  * The narrow interfaces between the voice logic and the outside world.
  *
- * VoiceLib / VConn / VPlayer: the subset of @discordjs/voice the session uses, wrapped by adapter.ts.
+ * VoiceLib / VConn / VMixer: the subset of @discordjs/voice the session uses, wrapped by adapter.ts.
  * DiscordSide: what the session needs from discord.js and from server.ts (post a message, notify Claude,
  * read access and dunk state). Both are injected, so session.ts and runtime.ts run under test against
  * fakes, and so a later move to a sidecar process (plan §2.1) replaces adapter.ts, not the logic.
@@ -36,7 +36,7 @@ export interface VConn {
   receiveReady(): boolean
   /** The channel the library believes it is in: it rewrites this when the bot is MOVED (joinConfig.channelId). */
   channelId(): string | null
-  attachPlayer(p: VPlayer): void
+  attachMixer(m: VMixer): void
   destroy(): void
 }
 
@@ -45,21 +45,28 @@ export interface VResource {
   playbackMs(): number
 }
 
+/** One track of the mixer. */
 export interface VPlayer {
-  /** Play an Ogg Opus byte stream. */
-  play(ogg: Readable): VResource
+  /** Play raw PCM (48 kHz stereo s16le), replacing what this track plays. */
+  play(pcm: Readable): VResource
+  /** Reports idle synchronously when something was playing or buffering. */
   stop(): void
-  pause(): void
-  unpause(): void
-  status(): 'idle' | 'buffering' | 'playing' | 'paused' | 'autopaused'
+  status(): 'idle' | 'buffering' | 'playing' | 'autopaused'
   onPlaying(cb: () => void): void
   onIdle(cb: () => void): void
   onError(cb: (e: Error) => void): void
 }
 
+/** What a connection plays: the two tracks mixed, so speech is heard over sounds and each stops on its own. */
+export interface VMixer {
+  readonly speech: VPlayer
+  readonly sounds: VPlayer
+  close(): void
+}
+
 export interface VoiceLib {
   join(opts: { guildId: string; channelId: string; adapterCreator: unknown }): VConn
-  createPlayer(): VPlayer
+  createMixer(): VMixer
   /** A fresh Opus decoder for one speaker's level metering, or null if none loads (then every packet counts as voice). */
   createDecoder(): PacketDecoder | null
   /** Resolves true once `conn` is in one of `statuses`, false after `ms`. */

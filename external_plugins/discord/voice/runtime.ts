@@ -12,7 +12,7 @@ import { QaLog } from './qa'
 import { VoiceIdAllocator, voiceIdChannel } from './ids'
 import { resolveVoicePolicy } from './access'
 import { ensureQaDir, type VoiceConfig } from './config'
-import { VoiceSession, type NoticeEntry, type SessionCtx, type SttJob } from './session'
+import { VoiceSession, type NoticeEntry, type SessionCtx, type SttJob, type TrackName } from './session'
 import { VOICE_TOOL_DEFS, VOICE_TOOL_NAMES } from './tools'
 import { TurnObserver } from './turns'
 import { buildDigest } from './report'
@@ -200,7 +200,9 @@ export class VoiceRuntime {
       }
       case 'voice_stop': {
         const s = this.pick(args.guild_id as string | undefined, undefined)
-        return `stopped; cleared ${s.stop('voice_stop')}`
+        const what = args.what ?? 'all'
+        if (what !== 'all' && what !== 'speech' && what !== 'sounds') throw new Error(`what must be "speech", "sounds" or "all", got ${JSON.stringify(what)}`)
+        return `stopped${what === 'all' ? '' : ` ${what}`}; cleared ${s.stop('voice_stop', what === 'all' ? undefined : what)}`
       }
       default: throw new Error(`unknown voice tool ${name}`)
     }
@@ -426,12 +428,12 @@ export class VoiceRuntime {
     if (this.sessions.size === 0) lines.push('not in any voice channel')
     for (const [id, r] of this.reconnecting) if (!this.sessions.has(id)) lines.push(`the connection to <#${r.channelId}> dropped; trying to get back in`)
     for (const s of this.sessions.values()) {
-      const q = s.queueInfo()
+      const track = (t: TrackName) => { const q = s.trackInfo(t); return `${q.current ?? '(nothing)'}${q.queued ? ` (+${q.queued} queued)` : ''}` }
       const present = s.humansPresent().map(u => s.labelled(u))
       lines.push(
         `<#${s.channelId}> (guild ${s.guildId}) — joined ${Math.round((this.now() - s.joinedAt) / 60_000)} min ago; listening: ${s.listening ? s.listenMode : 'off'}`,
         `  present: ${present.length ? present.join(', ') : '(nobody)'}`,
-        `  playing: ${q.current ?? '(nothing)'}; queued: ${q.queued}`,
+        `  saying: ${track('speech')}; playing: ${track('sounds')}`,
         `  latency: first audio p50 ${p50(s.recentFirstAudio)} ms; STT p50 ${p50(s.recentStt)} ms`,
         ...(s.recentErrors.length ? [`  recent errors:`, ...s.recentErrors.slice(-3).map(e => `    ${e}`)] : []),
       )

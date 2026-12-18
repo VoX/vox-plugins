@@ -15,8 +15,8 @@ async function joined(env: Record<string, string> = {}): Promise<Harness> {
   return x
 }
 const song = (x: Harness, n: string) => join(x.config.mediaRoots[0]!, n)
-const start = async (x: Harness, playedMs: number) => { for (let i = 0; i < 20 && x.lib.player.status() !== 'buffering'; i++) await new Promise(r => setTimeout(r, 5)); x.lib.player.startPlaying(); x.lib.player.played = playedMs }
-const end = async (x: Harness) => { x.lib.player.stop(); await flush() }
+const start = async (x: Harness, playedMs: number, p = x.lib.sounds) => { for (let i = 0; i < 20 && p.status() !== 'buffering'; i++) await new Promise(r => setTimeout(r, 5)); p.startPlaying(); p.played = playedMs }
+const end = async (x: Harness, p = x.lib.sounds) => { p.stop(); await flush() }
 const songs = (x: Harness) => x.discord.notifications.filter(n => /^song_/.test(n.meta.voice_event ?? '')).map(n => n.content)
 
 describe('song events', () => {
@@ -56,7 +56,7 @@ describe('song events', () => {
   })
   test('an empty room, a dunked channel and a spoken answer raise nothing', async () => {
     const x = await joined()
-    await x.rt.callTool('voice_speak', { text: 'hello' }); await start(x, 1000); await end(x)
+    await x.rt.callTool('voice_speak', { text: 'hello' }); await start(x, 1000, x.lib.player); await end(x, x.lib.player)
     x.discord.present = []
     await x.rt.callTool('voice_play', { path: song(x, 'one.wav') }); await start(x, 5000); await end(x)
     x.discord.present = [A]; x.discord.dunkEntry = { until: null, allow_mentions: true }

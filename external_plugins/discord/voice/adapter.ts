@@ -9,14 +9,15 @@
 
 import { ChannelType, PermissionFlagsBits, type Client } from 'discord.js'
 import type * as DV from '@discordjs/voice'
-import type { Readable } from 'stream'
-import type { AccessLike, ConnStatus, DiscordSide, Health, VConn, VoiceLib, VPlayer } from './types'
+import { Mixer } from './mixer'
+import { loadOpus, type OpusCodecs } from './opus'
+import type { AccessLike, ConnStatus, DiscordSide, Health, VConn, VMixer, VoiceLib } from './types'
 import type { DunkLike } from './access'
-import type { PacketDecoder } from './vad'
 
 const RAW = Symbol('raw')
 
-export const MAX_MISSED_FRAMES = 250
+/** What is played, after mixing. */
+export const PLAY_BITRATE = 96_000
 
 /** Resolve true once `target` is in one of `statuses`, false after `ms`. Ignores 'error' events. */
 export function waitForStatus(target: { state: { status: string }; on(ev: 'stateChange', cb: (o: unknown, n: { status: string }) => void): unknown; off(ev: 'stateChange', cb: (o: unknown, n: { status: string }) => void): unknown }, statuses: readonly string[], ms: number): Promise<boolean> {
@@ -46,25 +47,6 @@ export function receiveReady(c: { state: unknown }): boolean {
   return dave.protocolVersion === 0 || dave.session?.ready === true
 }
 
-/**
- * opusscript: Opus compiled to WASM, so no second native module. Only levels are read from what it decodes; the
- * packets themselves go to the transcriber untouched. If it cannot load, listening still works without the gate.
- */
-async function loadDecoderFactory(): Promise<() => PacketDecoder | null> {
-  try {
-    const { default: OpusScript } = await import('opusscript')
-    return () => {
-      try {
-        const d = new OpusScript(48_000, 1, OpusScript.Application.VOIP)
-        return {
-          decode: pkt => { const o = d.decode(pkt); return new Int16Array(o.buffer, o.byteOffset, o.length >> 1) },
-          close: () => { try { d.delete() } catch {} },
-        }
-      } catch { return null }
-    }
-  } catch { return () => null }
-}
-
 /** The library's VoiceConnectionDisconnectReason, by number. */
 const DISCONNECT_REASONS = ['websocket_close', 'adapter_unavailable', 'endpoint_removed', 'manual']
 
@@ -79,7 +61,9 @@ export function dropDetail(st: object, closeCode: number | null): string | undef
 
 export async function loadVoiceLib(): Promise<VoiceLib> {
   const V = await import('@discordjs/voice')
-  const createDecoder = await loadDecoderFactory()
+  // Opus in WASM, so no second native module. Without it the bot still listens, with no level metering, and cannot play.
+  let opus: OpusCodecs | null = null, opusError = ''
+  try { opus = await loadOpus() } catch (e) { opusError = (e as Error).message }
   const wrapConn = (c: DV.VoiceConnection): WithRaw<VConn, DV.VoiceConnection> => ({
     [RAW]: c,
     status: () => c.state.status as ConnStatus,
@@ -106,11 +90,11 @@ export async function loadVoiceLib(): Promise<VoiceLib> {
     subscribe: (userId, silenceMs) => c.receiver.subscribe(userId, { end: { behavior: V.EndBehaviorType.AfterSilence, duration: silenceMs } }),
     receiveReady: () => receiveReady(c),
     channelId: () => c.joinConfig.channelId,
-    attachPlayer: p => { c.subscribe((p as WithRaw<VPlayer, DV.AudioPlayer>)[RAW]) },
+    attachMixer: m => { c.subscribe((m as WithRaw<VMixer, DV.AudioPlayer>)[RAW]) },
     destroy: () => { if (c.state.status !== V.VoiceConnectionStatus.Destroyed) c.destroy() },
   })
   return {
-    createDecoder,
+    createDecoder: () => { try { return opus?.createDecoder() ?? null } catch { return null } },
     join: ({ guildId, channelId, adapterCreator }) => wrapConn(V.joinVoiceChannel({
       guildId, channelId,
       adapterCreator: adapterCreator as DV.DiscordGatewayAdapterCreator,
@@ -118,28 +102,20 @@ export async function loadVoiceLib(): Promise<VoiceLib> {
       selfDeaf: false,
       selfMute: false,
     })),
-    createPlayer: () => {
-      // maxMissedFrames: the default (5 frames = 100 ms) ends a STREAMED answer at the first network hiccup
-      // (measured: 900 ms of 3000 played after one 400 ms stall). 250 frames = 5 s of patience; the session's
-      // own watchdog handles a stream that is really dead.
-      const p = V.createAudioPlayer({ behaviors: { noSubscriber: V.NoSubscriberBehavior.Pause, maxMissedFrames: MAX_MISSED_FRAMES } })
-      const wrapped: WithRaw<VPlayer, DV.AudioPlayer> = {
-        [RAW]: p,
-        // Ogg Opus in, demuxed by prism's pure-JS demuxer: no Opus encoder/decoder is needed.
-        play: (ogg: Readable) => {
-          const r = V.createAudioResource(ogg, { inputType: V.StreamType.OggOpus })
-          p.play(r)
-          return { playbackMs: () => r.playbackDuration }
-        },
+    createMixer: () => {
+      // The mixer gives a packet every time it is asked, or ends the stream, so the player never counts a missed frame.
+      const p = V.createAudioPlayer({ behaviors: { noSubscriber: V.NoSubscriberBehavior.Pause } })
+      const mixer = new Mixer({
+        play: packets => { p.play(V.createAudioResource(packets, { inputType: V.StreamType.Opus })) },
         stop: () => { p.stop(true) },
-        pause: () => { p.pause() },
-        unpause: () => { p.unpause() },
-        status: () => p.state.status as ReturnType<VPlayer['status']>,
-        onPlaying: cb => { p.on(V.AudioPlayerStatus.Playing, () => cb()) },
+        waiting: () => p.state.status === V.AudioPlayerStatus.AutoPaused,
         onIdle: cb => { p.on(V.AudioPlayerStatus.Idle, () => cb()) },
-        onError: cb => { p.on('error', e => cb(e)) },
-      }
-      return wrapped
+        onError: cb => { p.on('error', cb) },
+      }, () => {
+        if (!opus) throw new Error(`no Opus encoder: ${opusError}`)
+        return opus.createEncoder(2, PLAY_BITRATE)
+      })
+      return Object.assign(mixer, { [RAW]: p })
     },
     // Not entersState: it rejects on ANY 'error' event the connection emits (a transient UDP error during the
     // DAVE handshake), which turned a recoverable hiccup into a failed join. This waits on state only.

@@ -3,38 +3,77 @@ import { mkdtempSync, readFileSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { loadVoiceLib, receiveReady } from './adapter'
-import { transcode, ttsArgs } from './ffmpeg'
+import { spawnSync } from 'child_process'
+import { playArgs, transcode, ttsArgs } from './ffmpeg'
 
 // These use the REAL @discordjs/voice (and so load the native DAVE module) but never open a connection.
 const dirs: string[] = []
 afterAll(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }) })
 
 describe('real @discordjs/voice, no network', () => {
-  test('loads dynamically; Ogg Opus from our ffmpeg demuxes into Opus packets with no NATIVE Opus library installed', async () => {
+  test('loads dynamically, with no NATIVE Opus library installed', async () => {
     const V = await import('@discordjs/voice')
     const report = V.generateDependencyReport()
     expect(report).toContain('@discordjs/opus: not found')
     expect(report).toContain('opusscript: 0.1.1')   // WASM, for level metering only
     expect(report).toMatch(/@snazzah\/davey: 0\.1\.\d+/)
-    const pcm = Buffer.alloc(24000 * 2)   // 1 s
-    for (let i = 0; i < 24000; i++) pcm.writeInt16LE(Math.round(Math.sin(i / 8) * 6000), i * 2)
-    const tc = transcode(process.env.DISCORD_VOICE_FFMPEG ?? 'ffmpeg', ttsArgs(24000), pcm)
-    const res = V.createAudioResource(tc.stdout, { inputType: V.StreamType.OggOpus })
-    const packets: Buffer[] = []
-    for await (const p of res.playStream) packets.push(p as Buffer)
-    await tc.done
-    // ~50 frames of 20 ms for 1 s (libopus may add one for its pre-skip).
-    expect(packets.length).toBeGreaterThanOrEqual(50)
-    expect(packets.length).toBeLessThanOrEqual(52)
-    expect(packets.every(p => p.length > 0 && p.length < 1276)).toBe(true)
   })
 
-  test('the wrapped player is created without a connection and starts idle', async () => {
-    const lib = await loadVoiceLib()
-    const p = lib.createPlayer()
-    expect(p.status()).toBe('idle')
-    p.stop()
+  // A subscriber that only keeps the packets: the real player and mixer, with no connection.
+  async function rig() {
+    const lib = await loadVoiceLib(), mixer = lib.createMixer() as any
+    const packets: Buffer[] = []
+    const player = mixer[Object.getOwnPropertySymbols(mixer)[0]!]
+    player.behaviors.noSubscriber = 'play'
+    const read = player._stepPrepare.bind(player)
+    player._stepPrepare = () => { const r = player.state.resource; if (r && !r.kept) { r.kept = true; const rd = r.read.bind(r); r.read = () => { const p = rd(); if (p && p.length > 3) packets.push(p); return p } } ; read() }
+    const heard = (hz: number) => {       // how loud one tone is, over the middle of what was sent
+      const d = lib.createDecoder()!, all = packets.map(p => d.decode(p)); d.close()
+      return all.map(a => { let re = 0, im = 0; for (let i = 0; i < a.length; i++) { const w = 2 * Math.PI * hz * i / 48_000; re += a[i]! * Math.cos(w); im += a[i]! * Math.sin(w) } return 2 * Math.hypot(re, im) / a.length })
+    }
+    return { mixer, packets, heard, player }
+  }
+  const ff = process.env.DISCORD_VOICE_FFMPEG ?? 'ffmpeg'
+  const tone = (hz: number, ms: number) => { const n = 24 * ms, b = Buffer.alloc(n * 2); for (let i = 0; i < n; i++) b.writeInt16LE(Math.round(6000 * Math.sin(2 * Math.PI * hz * i / 24_000)), i * 2); return b }
+  const until = async (f: () => boolean, ms: number) => { for (let t = 0; t < ms && !f(); t += 20) await new Promise(r => setTimeout(r, 20)) }
+
+  test('speech OVER a sound, through the real player and Opus: both tones in the same packets, and the sound outlives the speech', async () => {
+    const { mixer, packets, heard } = await rig()
+    mixer.sounds.play(transcode(ff, ttsArgs(24000), tone(500, 1600)).stdout)
+    await until(() => packets.length > 15, 3000)
+    const from = packets.length
+    mixer.speech.play(transcode(ff, ttsArgs(24000), tone(1500, 500)).stdout)
+    let over = -1
+    mixer.speech.onIdle(() => { over = packets.length })
+    await until(() => mixer.sounds.status() === 'idle' && over > 0, 4000)
+    const song = heard(500), voice = heard(1500)
+    const both = voice.filter((v, i) => v > 4000 && song[i]! > 4000).length
+    expect(both).toBeGreaterThan(20)                                    // ~25 frames of 20 ms
+    expect(voice.slice(0, from - 2).every(v => v < 500)).toBe(true)     // not before it was asked for
+    expect(song.slice(over + 3, over + 15).every(v => v > 4000)).toBe(true)
+    expect(Math.abs(packets.length - 80)).toBeLessThan(4)               // one stream of 1.6 s, not two
+    mixer.close()
+  }, 15000)
+
+  test('the mixer is created without a connection, both tracks idle', async () => {
+    const m = (await loadVoiceLib()).createMixer()
+    expect([m.speech.status(), m.sounds.status()]).toEqual(['idle', 'idle'])
+    m.speech.stop(); m.close()
   })
+
+  test('a long sound is read as it plays: 10 minutes of PCM is never held in memory', async () => {
+    const { mixer, packets } = await rig()
+    const wav = spawnSync(ff, ['-v', 'error', '-f', 'lavfi', '-i', 'sine=duration=600:sample_rate=8000', '-f', 'wav', 'pipe:1'], { maxBuffer: 1 << 25 }).stdout
+    const tc = transcode(ff, playArgs(0.2), wav)
+    let bytes = 0
+    const on = tc.stdout.on.bind(tc.stdout)
+    ;(tc.stdout as any).on = (ev: string, cb: (d: Buffer) => void) => on(ev, ev === 'data' ? (d: Buffer) => { bytes += d.length; cb(d) } : cb)
+    mixer.sounds.play(tc.stdout)
+    await until(() => packets.length > 60, 4000)
+    expect(packets.length).toBeGreaterThan(60)
+    expect(bytes).toBeLessThan(2_000_000)                               // of 115 MB
+    mixer.sounds.stop(); tc.kill(); mixer.close()
+  }, 15000)
 
   test('waitForStatus ignores error events (entersState rejects on them) and times out cleanly', async () => {
     const { EventEmitter } = await import('events')
@@ -48,24 +87,20 @@ describe('real @discordjs/voice, no network', () => {
     expect(await waitForStatus(t2, ['ready'], 50)).toBe(false)
   })
 
-  test('a streamed answer survives a 400 ms delivery gap (the default 5 missed frames cut it short)', async () => {
+  test('a streamed answer survives a 400 ms delivery gap', async () => {
     const { PassThrough } = await import('stream')
-    const lib = await loadVoiceLib()
-    const player = lib.createPlayer() as any
-    // No connection: let the player play to nobody, as the library allows with NoSubscriberBehavior.Play.
-    player[Object.getOwnPropertySymbols(player)[0]!].behaviors.noSubscriber = 'play'
-    const tone = (ms: number) => { const n = 24 * ms; const b = Buffer.alloc(n * 2); for (let i = 0; i < n; i++) b.writeInt16LE(Math.round(6000 * Math.sin(i / 9)), i * 2); return b }
+    const { mixer } = await rig()
     const pcm = new PassThrough()
-    const tc = transcode(process.env.DISCORD_VOICE_FFMPEG ?? 'ffmpeg', ttsArgs(24000), pcm)
-    const res = player.play(tc.stdout)
-    pcm.write(tone(1000))
-    await new Promise(r => setTimeout(r, 1400))
-    pcm.write(tone(2000))
-    pcm.end()
+    const tc = transcode(ff, ttsArgs(24000), pcm)
+    const res = mixer.speech.play(tc.stdout)
     let idle = false
-    player.onIdle(() => { idle = true })
-    for (let i = 0; i < 100 && !idle; i++) await new Promise(r => setTimeout(r, 100))
-    tc.kill()
+    mixer.speech.onIdle(() => { idle = true })
+    pcm.write(tone(400, 1000))
+    await new Promise(r => setTimeout(r, 1400))
+    pcm.write(tone(400, 2000))
+    pcm.end()
+    await until(() => idle, 6000)
+    tc.kill(); mixer.close()
     expect(res.playbackMs()).toBeGreaterThan(2800)
   }, 15000)
 

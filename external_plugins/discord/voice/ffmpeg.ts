@@ -1,11 +1,10 @@
 /**
- * ffmpeg transcoding for playback (plan §2.5): everything the bot speaks or plays becomes Ogg Opus here,
- * so @discordjs/voice only has to demux it (prism's pure-JS Ogg demuxer) and no Opus library is needed.
+ * ffmpeg transcoding for playback (plan §2.5): everything the bot speaks or plays becomes 48 kHz stereo PCM here, for
+ * the mixer (mixer.ts).
  *
  * ffmpeg reads STDIN ONLY. The plugin opens the file or the URL itself (after its own checks) and pipes
  * the bytes in; `-protocol_whitelist pipe` means a crafted input (an HLS playlist, a concat list, an
- * image2 pattern) cannot make ffmpeg open a file or a URL of its own choosing. Volume is applied here,
- * at transcode time, because inline volume would need an Opus encoder in-process.
+ * image2 pattern) cannot make ffmpeg open a file or a URL of its own choosing. Volume is applied here.
  */
 
 import { spawn } from 'child_process'
@@ -21,11 +20,8 @@ export function clampVolume(v: unknown): number {
   return Math.min(2, Math.max(0, n))
 }
 
-// Shared output: Opus in Ogg at 48 kHz stereo, written to stdout. Discord plays 48 kHz stereo Opus.
-// -page_duration 20000 + -flush_packets 1: one 20 ms page per packet, flushed at once. The muxer's default
-// is ~1 s pages, which for STREAMED TTS held the first audio back by seconds (measured on this box's
-// ffmpeg 7.0.2: first audio page at 2.1 s with the default, 130 ms with these, for PCM fed in real time).
-const OUT = ['-c:a', 'libopus', '-b:a', '96k', '-ar', '48000', '-ac', '2', '-page_duration', '20000', '-flush_packets', '1', '-f', 'ogg', 'pipe:1']
+// Output: raw PCM on stdout, every packet flushed at once (streamed speech must not wait for a full buffer).
+const OUT = ['-c:a', 'pcm_s16le', '-ar', '48000', '-ac', '2', '-flush_packets', '1', '-f', 's16le', 'pipe:1']
 const HEAD = ['-hide_banner', '-loglevel', 'error', '-nostdin']
 
 // What an untrusted file may be parsed as, and decoded with. The protocol whitelist stops a crafted input
@@ -37,7 +33,7 @@ export const PLAY_CODECS = 'mp3,mp3float,vorbis,opus,libopus,flac,aac,aac_fixed,
 export const KILL_GRACE_MS = 2000
 
 /**
- * Raw PCM from TTS (s16le mono at `rate`) to Ogg Opus. `speed` is the tempo, pitch kept (atempo, 0.5-2): asking the model
+ * Raw PCM from TTS (s16le mono at `rate`) to the mixer's PCM. `speed` is the tempo, pitch kept (atempo, 0.5-2): asking the model
  * for it is unreliable: "quick" made the same lines 3% shorter, "very fast" 19% (2026-12-18).
  */
 export function ttsArgs(rate: number, volume = 1, speed = 1): string[] {
@@ -57,7 +53,7 @@ export function ttsArgs(rate: number, volume = 1, speed = 1): string[] {
 }
 
 /**
- * An arbitrary audio file to Ogg Opus. `src: 'fd'` reads a SEEKABLE file descriptor passed as fd 3 (the only
+ * An arbitrary audio file to the mixer's PCM. `src: 'fd'` reads a SEEKABLE file descriptor passed as fd 3 (the only
  * way an MP4/M4A with its index at the end can be read: from a pipe ffmpeg cannot seek back to it and
  * produces nothing); `'pipe'` reads stdin.
  */
@@ -80,7 +76,7 @@ export function playArgs(volume: number, src: 'pipe' | 'fd' = 'pipe'): string[] 
 // `-nostdin` only stops ffmpeg treating stdin as an interactive console; `pipe:0` still reads it.
 
 export type Transcode = {
-  /** Ogg Opus bytes. Hand to createAudioResource(…, { inputType: StreamType.OggOpus }). */
+  /** 48 kHz stereo s16le. */
   stdout: Readable
   /** Resolves when ffmpeg exits cleanly OR because we killed it; rejects with its stderr otherwise. */
   done: Promise<void>

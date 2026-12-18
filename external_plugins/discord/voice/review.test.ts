@@ -195,7 +195,7 @@ describe('consent', () => {
     await x.clock.advance(2000)
     await x.rt.callTool('voice_play', { path: wav, in_reply_to: delivered(x)[0]!.meta.message_id })
     await flush()
-    x.lib.player.startPlaying()
+    x.lib.sounds.startPlaying()
     for (const t of ['did you see the game last night', 'bob pass me the chips', 'anyway what are we doing saturday']) {
       await x.clock.advance(4000); await say(x, A, 50, t); await x.clock.advance(2000)
     }
@@ -362,21 +362,6 @@ describe('session races', () => {
     expect(x.lib.conn.subscribeCalls).toContain(C)
   })
 
-  test('barge-in on music that is still BUFFERING pauses it as soon as it starts', async () => {
-    const x = await joined()
-    const wav = join(x.dir, 'media', 'song.wav')
-    spawnSync(x.config.ffmpegPath, ['-v', 'error', '-f', 'lavfi', '-i', 'sine=duration=1', '-y', wav])
-    await say(x, A, 50, 'tinyclaw play a song')
-    await x.clock.advance(2000)
-    await x.rt.callTool('voice_play', { path: wav, in_reply_to: delivered(x)[0]!.meta.message_id })
-    await flush()
-    expect(x.lib.player.status()).toBe('buffering')
-    x.lib.conn.talk(A, 20)
-    expect(x.lib.player.pauses).toBe(0)
-    x.lib.player.startPlaying()
-    expect(x.lib.player.pauses).toBe(1)
-  })
-
   test('the turn observer runs whenever a session exists, also after two joins finish together', async () => {
     const x = h()
     const presence = join(x.dir, 'presence')
@@ -406,18 +391,20 @@ describe('audio pipeline (fake player)', () => {
     const x = await joined()
     const fetched: string[] = []
     x.dl.fn = async url => { fetched.push(url); return Buffer.from('not audio at all') }
-    await x.rt.callTool('voice_speak', { text: 'first.' })
+    const wav = join(x.dir, 'media', 'song.wav')
+    spawnSync(x.config.ffmpegPath, ['-v', 'error', '-f', 'lavfi', '-i', 'sine=duration=1', '-y', wav])
+    await x.rt.callTool('voice_play', { path: wav })
     await x.rt.callTool('voice_play', { url: 'https://example.com/a.mp3' })
-    await x.rt.callTool('voice_speak', { text: 'third.' })
+    await x.rt.callTool('voice_play', { path: wav })
     await flush()
     expect(fetched).toEqual([])                               // not at call time
-    x.lib.player.startPlaying(); x.lib.player.finishPlaying(500)
+    x.lib.sounds.startPlaying(); x.lib.sounds.finishPlaying(500)
     await flush(); await flush()
     expect(fetched).toEqual(['https://example.com/a.mp3'])    // its turn
     // The fake player never starts it: the watchdog skips it (15 s + the 60 s download allowance for a URL)
     // and plays the third item.
     await x.clock.advance(76_000)
-    expect(x.lib.player.plays.length).toBe(3)
+    expect(x.lib.sounds.plays.length).toBe(3)
     expect(x.kinds('error').some(e => String(e.code).includes('did not start'))).toBe(true)
   })
 

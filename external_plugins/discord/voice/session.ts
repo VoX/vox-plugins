@@ -33,15 +33,13 @@ import { resolveVoicePolicy, voiceSpeakerAllowed, type VoicePolicy } from './acc
 import type { VoiceConfig } from './config'
 import type { QaKind, QaLog } from './qa'
 import type { VoiceIdAllocator } from './ids'
-import type { DiscordSide, VConn, VoiceLib, VPlayer, VReceiveStream, VResource } from './types'
+import type { DiscordSide, VConn, VMixer, VoiceLib, VPlayer, VReceiveStream, VResource } from './types'
 import { MIN_VOICED_MS, PREROLL_PACKETS, TAIL_PACKETS, VoiceGate, pcmDb, type PacketDecoder } from './vad'
 
 export const MIN_UTTERANCE_MS = 400
 export const MAX_UTTERANCE_PACKETS = 3000          // 60 s of 20 ms frames
-export const PAUSE_SONG_PACKETS = 20               // a song pauses after 0.4 s of continuous speech
 /** Talking over the bot (config.bargeMs) starts again from zero after this long without speech. */
 export const TALKED_OVER_GAP_MS = 1000
-export const BARGE_RESUME_MS = 1500
 /** A leave is reported after this long, so a reconnecting client is not "left" and "joined". */
 export const LEAVE_HOLD_MS = 5_000
 /** Per person: this many join/leave reports in the window go out at once, then one per PRESENCE_GAP_MS. */
@@ -131,8 +129,6 @@ type OpenUtt = {
   startedAt: number
   /** The last packet with VOICE in it: when they actually stopped talking. */
   lastPacketAt: number
-  /** Consecutive voiced packets, for barge-in. */
-  run: number
   /** Level metering for this stream; null = no decoder, every packet counts as voice. */
   decoder: PacketDecoder | null
   gate: VoiceGate
@@ -196,6 +192,10 @@ type PlayItem = {
   watch?: unknown
 }
 
+export type TrackName = 'speech' | 'sounds'
+/** One of the mixer's two tracks: what plays on it now and what waits. They never wait for each other. */
+type Track = { player: VPlayer; queue: PlayItem[]; current: PlayItem | null }
+
 /** What the posted notice told people. Changes that record more need a new notice first. */
 /** What the posted notice covers. `all`: everything said is handed to the assistant, not only what is said to it. */
 type Consent = { listen: boolean; qa: boolean; qaAudio: boolean; all: boolean }
@@ -208,7 +208,9 @@ export class VoiceSession {
   channelName: string
   readonly joinedAt: number
   conn: VConn | null = null
-  player: VPlayer
+  private mixer: VMixer
+  private speech: Track
+  private sounds: Track
   policy: VoicePolicy
   listening = false
   listenMode: 'addressed' | 'everything' | 'off' = 'off'
@@ -236,14 +238,9 @@ export class VoiceSession {
   /** Follow-up windows per person being answered: until when (Infinity while their answer plays). */
   private followups = new Map<string, number>()
   private lastAddressed: { userId: string; at: number } | null = null
-  private queue: PlayItem[] = []
-  private current: PlayItem | null = null
   private playbacks = new Map<string, Playback>()
-  private bargePaused: string | null = null
   /** How much the person being answered has said over the answer now playing. */
   private talkedOver = { responseId: '', ms: 0, lastAt: 0 }
-  private bargePauseWhenPlaying = false
-  private bargeTimer: unknown = null
   private tick: unknown = null
   private aloneSince: number | null = null
   private notReadySince: number | null = null
@@ -271,10 +268,16 @@ export class VoiceSession {
     this.policy = policy
     this.joinedAt = ctx.now()
     this.lastActivity = ctx.now()
-    this.player = ctx.lib.createPlayer()
-    this.player.onIdle(() => this.onPlayerIdle())
-    this.player.onPlaying(() => this.onPlayerPlaying())
-    this.player.onError(e => this.error('player', e.message))
+    this.mixer = ctx.lib.createMixer()
+    const track = (player: VPlayer): Track => {
+      const t: Track = { player, queue: [], current: null }
+      player.onIdle(() => this.onPlayerIdle(t))
+      player.onPlaying(() => this.onPlayerPlaying(t))
+      player.onError(e => this.error('player', e.message))
+      return t
+    }
+    this.speech = track(this.mixer.speech)
+    this.sounds = track(this.mixer.sounds)
     this.planner = new DeliveryPlanner({
       now: ctx.now,
       setTimer: ctx.setTimer,
@@ -417,7 +420,7 @@ export class VoiceSession {
     }
     abortIfLeft()
     this.connecting = false
-    this.conn!.attachPlayer(this.player)
+    this.conn!.attachMixer(this.mixer)
 
     // Who is here. Bot-ness is resolved (users.fetch, cached) before the notice so the notice record and
     // the "alone" check see humans only.
@@ -512,7 +515,6 @@ export class VoiceSession {
 
   /** SYNCHRONOUS until subscribe(). Do not add an await above it. */
   onSpeakingStart(userId: string): void {
-    // (packets arriving are not yet speech: with level metering, only voice keeps their song paused)
     if (!this.listening || !this.conn || this.left) return
     if (userId === this.ctx.discord.botUserId()) return
     this.lastActivity = this.ctx.now()
@@ -531,7 +533,7 @@ export class VoiceSession {
     const stream = this.conn.subscribe(userId, this.ctx.config.silenceMs)
     const now = this.ctx.now()
     const decoder = this.ctx.lib.createDecoder()
-    const u: OpenUtt = { userId, stream, writer: new OggOpusWriter(), startedAt: now, lastPacketAt: now, run: 0,
+    const u: OpenUtt = { userId, stream, writer: new OggOpusWriter(), startedAt: now, lastPacketAt: now,
       decoder, gate: new VoiceGate(), waiting: decoder !== null, quiet: [], voicedMs: 0, cut: 0, heardPackets: 0, preReady: 0, decryptError: null, discard: false, closed: false, botCheck: null }
     this.open.set(userId, u)
     const conn = this.conn
@@ -543,23 +545,18 @@ export class VoiceSession {
       u.heardPackets++
       if (!this.isVoice(u, pkt)) {
         u.quiet.push(pkt)
-        // An open mic keeps sending: their music resumes, and their sentence ends, on silence — not on the packets stopping.
-        this.armUnpause(userId, false)
+        // An open mic keeps sending: their sentence ends on silence, not on the packets stopping.
         if (u.waiting) { if (u.quiet.length > PREROLL_PACKETS) u.quiet.shift() }
         else if (t - u.lastPacketAt >= this.ctx.config.silenceMs) this.cutUtterance(u)
         return
       }
       this.lastActivity = t
-      this.cancelUnpause(userId)
-      if (u.waiting) { u.waiting = false; u.startedAt = t - u.quiet.length * 20; u.run = 0 }
+      if (u.waiting) { u.waiting = false; u.startedAt = t - u.quiet.length * 20 }
       for (const q of u.quiet) u.writer.push(q)
       u.quiet = []
       u.writer.push(pkt)
       u.voicedMs += 20
-      if (t - u.lastPacketAt > 200) u.run = 0
-      u.run++
       u.lastPacketAt = t
-      if (u.run === PAUSE_SONG_PACKETS) this.maybePauseSong(userId)
       this.maybeBargeIn(userId, t)
       // 60 s without a pause: hand over what there is and keep listening on the same stream. (Destroying it would
       // lose them until their client next stops sending, which an open mic never does.)
@@ -590,26 +587,12 @@ export class VoiceSession {
     const end = this.ctx.now()
     const check = u.botCheck
     u.writer = new OggOpusWriter(); u.quiet = u.quiet.slice(-PREROLL_PACKETS)
-    u.startedAt = end; u.voicedMs = 0; u.run = 0; u.preReady = 0; u.heardPackets = 0
+    u.startedAt = end; u.voicedMs = 0; u.preReady = 0; u.heardPackets = 0
     u.waiting = u.decoder !== null; u.cut++
     if (check) {
       void check.then(isBot => { if (!isBot && !u.discard) this.processClosed(seg, end) })
         .catch(e => this.error('listen', String((e as Error)?.message ?? e)))
     } else if (!u.discard) this.processClosed(seg, end)
-  }
-
-  /** Their song was paused because they spoke: resume it after 1.5 s without speech. */
-  private armUnpause(userId: string, restart: boolean): void {
-    if (this.bargePaused !== userId) return
-    if (this.bargeTimer !== null) { if (!restart) return; this.ctx.clearTimer(this.bargeTimer) }
-    this.bargeTimer = this.ctx.setTimer(() => {
-      this.bargeTimer = null
-      if (this.bargePaused === userId) { this.bargePaused = null; this.bargePauseWhenPlaying = false; this.player.unpause() }
-    }, BARGE_RESUME_MS)
-  }
-
-  private cancelUnpause(userId: string): void {
-    if (this.bargePaused === userId && this.bargeTimer !== null) { this.ctx.clearTimer(this.bargeTimer); this.bargeTimer = null }
   }
 
   onSpeakingEnd(userId: string): void {
@@ -618,7 +601,6 @@ export class VoiceSession {
       if (un.timer !== null) this.ctx.clearTimer(un.timer)
       un.timer = this.ctx.setTimer(() => this.closeUnsubscribed(userId), this.ctx.config.silenceMs)
     }
-    this.armUnpause(userId, true)
   }
 
   /** Someone we don't capture is talking: time it from speaking events only, and record why. */
@@ -906,7 +888,7 @@ export class VoiceSession {
     const chunks = chunkForTts(text, TTS_STREAM_CHUNK_CHARS)
     const resp = this.noteResponse({ tool: a.internal ? 'notice' : 'voice_speak', text, inReplyTo: a.inReplyTo ?? null, toUserId: a.toUserId ?? null, realReplyTo: a.internal ? 'notice' : null })
     const answering = a.internal ? null : a.toUserId ?? resp.toUserId ?? this.recentAddressed()
-    if (a.interrupt) this.stop('interrupt')
+    if (a.interrupt) this.stop('interrupt', 'speech')
     const gen = this.stopGen
     // The mirror carries what was SAID: the performance tags are stripped from the chat copy only. It posts
     // IN PARALLEL with synthesis and is awaited only for this call's return value, AFTER the answer is
@@ -979,7 +961,7 @@ export class VoiceSession {
         ready = ready.catch(e => { chunkFailed(i, e); throw new TtsAborted('chunk failed') })
         ready.catch(() => {})   // handled: an item dropped before its turn never awaits it
       }
-      this.queue.push({
+      this.speech.queue.push({
         responseId: resp.responseId, kind: 'tts', label: `tts ${i + 1}/${chunks.length}`, answering, started: false,
         input: async () => { const st = await ready; return { data: st.pcm, args: ttsArgs(st.rate, this.ctx.config.ttsVolume, this.ctx.config.ttsSpeed) } },
         cancel,
@@ -987,9 +969,10 @@ export class VoiceSession {
       })
     })
     // The follow-up window is opened by onPlayerPlaying when this answer's first audio actually PLAYS — not
-    // here: queued behind a song, it would otherwise deliver everything that person says for the whole wait.
-    this.pump()
-    const ahead = this.queue.filter(q => q.responseId !== resp.responseId).length + (this.current && this.current.responseId !== resp.responseId ? 1 : 0)
+    // here: queued behind another answer, it would otherwise deliver everything that person says for the whole wait.
+    this.pump(this.speech)
+    const { queue, current } = this.speech
+    const ahead = queue.filter(q => q.responseId !== resp.responseId).length + (current && current.responseId !== resp.responseId ? 1 : 0)
     const mirrored = await mirrorP
     // Everyone it could be for has their headphones off: say so, so the answer can go in text instead.
     const deaf = (answering ? [answering] : this.humansPresent()).filter(u => this.ctx.discord.audioState(this.guildId, u) === 'deafened')
@@ -1024,17 +1007,17 @@ export class VoiceSession {
       item = { kind: 'url', label, started: false, input: async () => ({ data: this.seekable(await this.ctx.downloadUrl(url)), args: playArgs(volume, 'fd') }) }
     }
     const resp = this.noteResponse({ tool: 'voice_play', file: label, inReplyTo: a.inReplyTo ?? null, toUserId: a.toUserId ?? null })
-    if (a.interrupt) this.stop('interrupt')
-    // Who may PAUSE it by talking: the requester. A song never opens a follow-up window (that would deliver
-    // all their chatter for the length of the song).
-    const answering = resp.toUserId ?? this.recentAddressed()
+    if (a.interrupt) this.stop('interrupt', 'sounds')
     this.playbacks.set(resp.responseId, {
       responseId: resp.responseId, tool: 'voice_play', t0: this.ctx.now(), ttsMs: null, firstAudioAt: null,
       playedMs: 0, totalMs: 0, items: 1, finished: 0, interruptedBy: null, answering: null, written: false, text: null, expectedMs: null,
     })
-    this.queue.push({ ...item, responseId: resp.responseId, answering })
-    this.pump()
-    return `queued ${label}, length unknown until played (capped at 10 min)${this.queue.length > 1 ? `; ${this.queue.length - 1} ahead of it` : ''}`
+    // Nobody is "answered" by a sound: talking neither stops it nor opens a follow-up window (that would deliver all
+    // their chatter for the length of a song).
+    this.sounds.queue.push({ ...item, responseId: resp.responseId, answering: null })
+    const ahead = this.sounds.queue.length - 1 + (this.sounds.current ? 1 : 0)
+    this.pump(this.sounds)
+    return `${ahead ? 'queued' : 'playing'} ${label}, length unknown until played (capped at 10 min)${ahead ? `; ${ahead} ahead of it` : ''}`
   }
 
   /** A downloaded file as a seekable fd: written 0600 to the private scratch dir, opened, and unlinked at once. */
@@ -1045,76 +1028,76 @@ export class VoiceSession {
     try { return { fd: openSync(p, 'r') } } finally { try { unlinkSync(p) } catch {} }
   }
 
-  /** Stop playback and clear the queue. Returns how many queued items were dropped. */
-  stop(reason: string): number {
+  /** Stop a track (both, if not told which) and clear its queue. Returns how many queued items were dropped. */
+  stop(reason: string, which?: TrackName): number {
     // player.stop() reports its Idle synchronously, which looks exactly like a song that ended by itself.
     this.stopping = true
-    try { return this.stopAll(reason) } finally { this.stopping = false }
+    try {
+      if (which !== 'sounds') this.stopGen++
+      return (which !== 'sounds' ? this.stopTrack(this.speech, reason) : 0) + (which !== 'speech' ? this.stopTrack(this.sounds, reason) : 0)
+    } finally { this.stopping = false }
   }
 
-  private stopAll(reason: string): number {
-    this.stopGen++
-    const cleared = this.queue.length
-    for (const it of this.queue) this.finishItem(it, reason)
-    this.queue = []
-    if (this.bargePaused) { this.bargePaused = null; this.bargePauseWhenPlaying = false; if (this.bargeTimer !== null) { this.ctx.clearTimer(this.bargeTimer); this.bargeTimer = null } }
-    const c = this.current
+  private stopTrack(tr: Track, reason: string): number {
+    const cleared = tr.queue.length
+    for (const it of tr.queue) this.finishItem(it, reason)
+    tr.queue = []
+    const c = tr.current
     if (c) {
       const pb = this.playbacks.get(c.responseId)
       if (pb && !pb.interruptedBy) pb.interruptedBy = reason
       // Abort its TTS request too (a single-chunk answer has no queued sibling to do it).
       try { c.cancel?.() } catch {}
-      // The library emits Idle synchronously from stop() when something was playing or buffering, and
+      // The player reports Idle synchronously from stop() when something was playing or buffering, and
       // onPlayerIdle finishes the item. An item still being prepared (player already idle) gets no event:
       // finish it here.
-      this.player.stop()
-      if (this.current === c) { this.current = null; this.finishItem(c, reason) }
+      tr.player.stop()
+      if (tr.current === c) { tr.current = null; this.finishItem(c, reason) }
     }
     return cleared
   }
 
-  queueInfo(): { current: string | null; queued: number } {
-    return { current: this.current ? `${this.current.kind}: ${this.current.label}` : null, queued: this.queue.length }
+  trackInfo(which: TrackName): { current: string | null; queued: number } {
+    const { current, queue } = this[which]
+    return { current: current?.label ?? null, queued: queue.length }
   }
 
-  private pump(): void {
-    if (this.current || this.queue.length === 0 || !this.conn || this.left) return
-    const item = this.queue.shift()!
-    this.current = item
+  private pump(tr: Track): void {
+    if (tr.current || tr.queue.length === 0 || !this.conn || this.left) return
+    const item = tr.queue.shift()!
+    tr.current = item
     // The watchdog covers PREPARING too: an input that never resolves (a stalled earlier chunk, a download
     // that hangs) is skipped like a stream that never starts.
-    this.watch(item)
+    this.watch(tr, item)
     void (async () => {
       try {
         const { data, args } = await item.input()
-        if (this.current !== item) { release(data); return }   // stopped or skipped while preparing
+        if (tr.current !== item) { release(data); return }   // stopped or skipped while preparing
         if (Buffer.isBuffer(data) && data.length === 0) throw new Error('nothing to play')
         item.tc = transcode(this.ctx.config.ffmpegPath, args, data)
         item.tc.done.catch(e => this.error('ffmpeg', (e as Error).message))
-        item.res = this.player.play(item.tc.stdout)
+        item.res = tr.player.play(item.tc.stdout)
       } catch (e) {
         if (!(e instanceof TtsAborted)) this.error(item.kind === 'tts' ? 'tts' : 'play', (e as Error).message)
-        if (this.current === item) { this.current = null; this.finishItem(item, null); this.pump() }
+        if (tr.current === item) { tr.current = null; this.finishItem(item, null); this.pump(tr) }
       }
     })().catch(e => this.error('play', String((e as Error)?.message ?? e)))
   }
 
   /**
-   * Playback watchdog. An item that never starts playing, or stops making progress while not deliberately
-   * paused, is abandoned with an error and the queue moves on — so one dead stream cannot wedge the player.
+   * Playback watchdog. An item that never starts playing, or stops making progress, is abandoned
+   * with an error and the queue moves on — so one dead stream cannot wedge its track.
    */
-  private watch(item: PlayItem): void {
+  private watch(tr: Track, item: PlayItem): void {
     const startedAt = this.ctx.now()
     // A URL is downloaded while its item is current: allow the download deadline before "did not start".
     const startTimeout = PLAY_START_TIMEOUT_MS + (item.kind === 'url' ? PLAY_DOWNLOAD_DEADLINE_MS : 0)
     let lastMs = 0
     let lastProgressAt = startedAt
     item.watch = this.ctx.setRepeat(() => {
-      if (this.current !== item) { if (item.watch !== undefined) this.ctx.clearRepeat(item.watch); return }
+      if (tr.current !== item) { if (item.watch !== undefined) this.ctx.clearRepeat(item.watch); return }
       const now = this.ctx.now()
-      const st = this.player.status()
       const played = item.res ? item.res.playbackMs() : 0
-      if (st === 'paused' || this.bargePaused) { lastProgressAt = now; return }
       if (played > lastMs) { lastMs = played; lastProgressAt = now; return }
       const stalled = !item.started ? now - startedAt > startTimeout : now - lastProgressAt > PLAY_STALL_MS
       if (!stalled) return
@@ -1123,15 +1106,14 @@ export class VoiceSession {
       if (pb && !pb.interruptedBy) pb.interruptedBy = 'stalled'
       try { item.cancel?.() } catch {}
       try { item.tc?.kill() } catch {}
-      this.player.stop()
-      if (this.current === item) { this.current = null; this.finishItem(item, 'stalled'); this.pump() }
+      tr.player.stop()
+      if (tr.current === item) { tr.current = null; this.finishItem(item, 'stalled'); this.pump(tr) }
     }, 1000)
   }
 
-  private onPlayerPlaying(): void {
-    const item = this.current
+  private onPlayerPlaying(tr: Track): void {
+    const item = tr.current
     if (!item) return
-    if (this.bargePauseWhenPlaying && this.bargePaused) { this.bargePauseWhenPlaying = false; this.player.pause() }
     if (item.started) return
     item.started = true
     this.lastActivity = this.ctx.now()
@@ -1150,11 +1132,11 @@ export class VoiceSession {
     }
   }
 
-  private onPlayerIdle(): void {
-    const item = this.current
+  private onPlayerIdle(tr: Track): void {
+    const item = tr.current
     if (!item) return
-    if (this.player.status() !== 'idle') return
-    this.current = null
+    if (tr.player.status() !== 'idle') return
+    tr.current = null
     // A TTS stream that went quiet mid-answer WITHOUT finishing: the player ran out (after its 5 s allowance)
     // and went idle. That is a cut answer, not an ended one: abort the request, drop the rest of the answer
     // (it would wait on this stream for up to 2 minutes and then play stale), and record it.
@@ -1163,22 +1145,22 @@ export class VoiceSession {
       const pb = this.playbacks.get(item.responseId)
       if (pb && !pb.interruptedBy) pb.interruptedBy = 'starved'
       try { item.cancel?.() } catch {}
-      const rest = this.queue.filter(q => q.responseId === item.responseId)
-      this.queue = this.queue.filter(q => q.responseId !== item.responseId)
+      const rest = tr.queue.filter(q => q.responseId === item.responseId)
+      tr.queue = tr.queue.filter(q => q.responseId !== item.responseId)
       this.finishItem(item, 'starved')
       for (const it of rest) this.finishItem(it, 'starved')
-      this.pump()
+      this.pump(tr)
       return
     }
     // A file or download that "played" without a single frame (an unsupported or unreadable file): an error.
     if (item.kind !== 'tts' && (!item.res || item.res.playbackMs() === 0)) {
       this.error('play', `${item.label}: nothing played (unsupported, empty or unreadable audio)`)
       this.finishItem(item, 'nothing_played')
-      this.pump()
+      this.pump(tr)
       return
     }
     this.finishItem(item, null)
-    this.pump()
+    this.pump(tr)
   }
 
   private finishItem(item: PlayItem, interruptedBy: string | null): void {
@@ -1224,7 +1206,7 @@ export class VoiceSession {
     const humans = this.humansPresent()
     if (humans.length === 0) return
     const failed = pb.firstAudioAt === null || pb.interruptedBy === 'nothing_played' || pb.interruptedBy === 'stalled'
-    const more = this.queue.filter(q => q.kind !== 'tts').length
+    const more = this.sounds.queue.length
     if (!failed && more > 0) return
     const sec = Math.round(pb.playedMs / 1000)
     const time = `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`
@@ -1236,35 +1218,23 @@ export class VoiceSession {
   /**
    * Only the person being answered can stop what the bot says, and only by talking over it for config.bargeMs (4 s) in
    * all: pauses under a second do not count and do not reset it, a longer one does. Speech from before the answer became
-   * audible does not count either.
+   * audible does not count either. What is playing on the other track goes on.
    */
   private maybeBargeIn(userId: string, t: number): void {
-    const cur = this.current
-    if (!cur || cur.kind !== 'tts' || cur.answering !== userId) return
-    if (this.policy.settings.bargeIn !== 'answered' || this.player.status() !== 'playing') return
+    const tr = this.speech, cur = tr.current
+    if (!cur || cur.answering !== userId) return
+    if (this.policy.settings.bargeIn !== 'answered' || tr.player.status() !== 'playing') return
     const o = this.talkedOver
     if (o.responseId !== cur.responseId || t - o.lastAt > TALKED_OVER_GAP_MS) { o.responseId = cur.responseId; o.ms = 0 }
     o.ms += 20; o.lastAt = t
     if (o.ms < this.ctx.config.bargeMs) return
     const pb = this.playbacks.get(cur.responseId)
     if (pb) pb.interruptedBy = userId
-    const rest = this.queue.filter(q => q.responseId === cur.responseId)
-    this.queue = this.queue.filter(q => q.responseId !== cur.responseId)
+    const rest = tr.queue.filter(q => q.responseId === cur.responseId)
+    tr.queue = tr.queue.filter(q => q.responseId !== cur.responseId)
     try { cur.cancel?.() } catch {}
     for (const it of rest) this.finishItem(it, userId)
-    this.player.stop()
-  }
-
-  /** The person a song was played for pauses it by speaking (0.4 s of continuous speech, plan §2.5). */
-  private maybePauseSong(userId: string): void {
-    const cur = this.current
-    if (!cur || cur.kind === 'tts' || cur.answering !== userId || this.policy.settings.bargeIn !== 'answered') return
-    const pb = this.playbacks.get(cur.responseId)
-    this.bargePaused = userId
-    if (pb && !pb.interruptedBy) pb.interruptedBy = `${userId} (paused)`
-    // pause() only works on a PLAYING player: if the song is still buffering, pause as soon as it starts.
-    if (this.player.status() === 'playing') this.player.pause()
-    else this.bargePauseWhenPlaying = true
+    tr.player.stop()
   }
 
   // ── health, consent changes, auto-leave ───────────────────────────────────────────────────────────
@@ -1382,7 +1352,7 @@ export class VoiceSession {
     } else this.aloneSince = null
     if (this.checkMoved()) return
     const idle = this.ctx.config.idleMinutes * 60_000
-    if (idle > 0 && now - this.lastActivity >= idle && !this.current && this.queue.length === 0) { void this.leave('idle').catch(e => this.error('leave', String((e as Error)?.message ?? e))); return }
+    if (idle > 0 && now - this.lastActivity >= idle && [this.speech, this.sounds].every(t => !t.current && t.queue.length === 0)) { void this.leave('idle').catch(e => this.error('leave', String((e as Error)?.message ?? e))); return }
     // A connection stuck outside Ready (signalling/connecting with no way back) is given up on.
     if (this.conn && this.conn.status() !== 'ready') {
       this.notReadySince ??= now
@@ -1479,6 +1449,7 @@ export class VoiceSession {
     for (const p of this.presence.values()) if (p.timer !== null) { this.ctx.clearTimer(p.timer); p.timer = null }
     this.planner.dropAll('dropped:left')
     this.stop('leave')
+    this.mixer.close()
     try { this.conn?.destroy() } catch {}
     this.conn = null
     this.qa('session', { guild: this.guildId, reason, ...this.people(this.humansPresent()) })

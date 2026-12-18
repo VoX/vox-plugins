@@ -14,7 +14,7 @@ import type { Readable } from 'stream'
 import { VoiceRuntime } from './runtime'
 import { loadVoiceConfig, type VoiceConfig } from './config'
 import type { FetchLike } from './gemini'
-import type { ConnStatus, DiscordSide, VConn, VoiceLib, VPlayer, VReceiveStream } from './types'
+import type { ConnStatus, DiscordSide, VConn, VMixer, VoiceLib, VPlayer, VReceiveStream } from './types'
 import type { QaRecord } from './qa'
 import type { PacketDecoder } from './vad'
 
@@ -92,7 +92,8 @@ export class FakeConn implements VConn {
     return s
   }
   receiveReady() { return this.rr }
-  attachPlayer() {}
+  mixer: VMixer | null = null
+  attachMixer(m: VMixer) { this.mixer = m }
   destroy() { this.destroyed = true; this.setStatus('destroyed') }
   setStatus(s: ConnStatus, detail?: string) { const from = this.st; this.st = s; for (const cb of this.statusCbs) cb(s, from, detail) }
   drop(detail: string) { this.setStatus('disconnected', detail) }
@@ -114,14 +115,12 @@ export class FakeConn implements VConn {
 export class FakePlayer implements VPlayer {
   st: ReturnType<VPlayer['status']> = 'idle'
   plays: Readable[] = []
-  stops = 0; pauses = 0; unpauses = 0
+  stops = 0
   played = 0
   private playingCbs: Array<() => void> = []
   private idleCbs: Array<() => void> = []
-  play(ogg: Readable) { this.plays.push(ogg); ogg.resume(); this.st = 'buffering'; return { playbackMs: () => this.played } }
+  play(pcm: Readable) { this.plays.push(pcm); pcm.resume(); this.st = 'buffering'; return { playbackMs: () => this.played } }
   stop() { this.stops++; if (this.st !== 'idle') { this.st = 'idle'; for (const cb of this.idleCbs) cb() } }
-  pause() { this.pauses++; this.st = 'paused' }
-  unpause() { this.unpauses++; this.st = 'playing' }
   status() { return this.st }
   onPlaying(cb: () => void) { this.playingCbs.push(cb) }
   onIdle(cb: () => void) { this.idleCbs.push(cb) }
@@ -132,7 +131,7 @@ export class FakePlayer implements VPlayer {
 
 export class FakeLib implements VoiceLib {
   conns: FakeConn[] = []
-  players: FakePlayer[] = []
+  mixers: Array<{ speech: FakePlayer; sounds: FakePlayer; closed: boolean; close(): void }> = []
   readyOnJoin = true
   join(): VConn {
     const c = new FakeConn()
@@ -143,10 +142,16 @@ export class FakeLib implements VoiceLib {
   /** null = no level metering (every packet is voice), as the older tests assume. */
   decoder: (() => PacketDecoder) | null = null
   createDecoder(): PacketDecoder | null { return this.decoder ? this.decoder() : null }
-  createPlayer(): VPlayer { const p = new FakePlayer(); this.players.push(p); return p }
+  createMixer(): VMixer {
+    const m = { speech: new FakePlayer(), sounds: new FakePlayer(), closed: false, close() { m.closed = true } }
+    this.mixers.push(m)
+    return m
+  }
   async waitStatus(conn: VConn, statuses: ConnStatus[]): Promise<boolean> { return statuses.includes(conn.status()) }
   get conn(): FakeConn { return this.conns[this.conns.length - 1]! }
-  get player(): FakePlayer { return this.players[this.players.length - 1]! }
+  /** The speech track. */
+  get player(): FakePlayer { return this.mixers.at(-1)!.speech }
+  get sounds(): FakePlayer { return this.mixers.at(-1)!.sounds }
 }
 
 type Deferred = { promise: Promise<void>; resolve(): void; reject(e: Error): void }

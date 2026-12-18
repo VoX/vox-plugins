@@ -285,7 +285,7 @@ function leaveVoice(): void {
 }
 
 async function playOgg(stream: NodeJS.ReadableStream, maxMs: number): Promise<{ played: boolean; ms: number }> {
-  const res = V.createAudioResource(stream as any, { inputType: V.StreamType.OggOpus })
+  const res = V.createAudioResource(stream as any, { inputType: V.StreamType.Raw })
   player.play(res)
   try {
     await V.entersState(player, V.AudioPlayerStatus.Playing, 10_000)
