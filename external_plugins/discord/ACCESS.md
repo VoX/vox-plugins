@@ -97,6 +97,7 @@ guild he does not administer.
 | `/access action:remove` | Remove the channel's grant. If the server is also granted, the reply warns that the channel is still covered. |
 | `/access action:grant scope:server` | Grant the **whole server the command is run in** — every channel and thread, present and future. Same `mentions_only` option and the same merge behaviour. Refused in DMs and when combined with `channel:` or `user:`. |
 | `/access action:remove scope:server` | Remove the server-wide grant. Channels with their own entries keep working, and the reply says how many. |
+| `/access action:grant voice:true` | Voice bots only (`DISCORD_VOICE=1`): also turn voice on (or `false`: off) for the entry being granted. See [Voice channels](#voice-channels). |
 
 `scope` defaults to `channel`, so every invocation from before 0.8.5 means what it did. The server is always the one the command is typed in — it is not an option — so a grant can only ever target the server you are looking at. There is no slash-command option for a server entry's `allowFrom`, exactly as there is none for a channel's; set it with `/discord:access guild add … --allow`.
 
@@ -104,6 +105,41 @@ Replies are ephemeral. Writes go through the same lock + atomic-save path as
 the `/discord:access` skill. In static mode (`DISCORD_ACCESS_MODE=static`)
 `grant`/`remove` reply that access is read-only instead of silently no-oping;
 `list` still works (showing the boot snapshot).
+
+## Voice channels
+
+Only for a bot running with `DISCORD_VOICE=1` (see the README's [Voice channels](./README.md#voice-channels)). Voice
+is turned on per channel or per server with a `voice` object on the same `groups` / `guilds` entry that grants text:
+
+```jsonc
+"groups": {
+  "769723286828351531": {             // a VOICE channel's id
+    "requireMention": true,           // its text chat, exactly as for any channel
+    "allowFrom": [],                  // ALSO whose speech is handled; empty = everyone in the call
+    "voice": {
+      "enabled": true,                // must be exactly true
+      "names": ["tinyclaw", "tiny claw"],  // spoken names that address the bot; omit to derive from its username
+      "deliver": "addressed",         // "addressed" = listen; "off" = speak only, never listen
+      "bargeIn": "answered",          // the person being answered can interrupt; "off" = nobody
+      "mirror": true,                 // post what the bot says into the channel's text chat
+      "announce": false,              // also SPEAK the notice (it is always posted as text)
+      "qa": true,                     // write the QA log for this channel
+      "qaAudio": false,               // keep each utterance's audio for DISCORD_VOICE_QA_AUDIO_DAYS (default 7)
+      "context": false                // not built (decision: off); true is ignored with a log line
+    }
+  }
+}
+```
+
+- **Same lookup as text.** A channel's own `groups` entry wins outright over its server's `guilds` entry, with no
+  merging: a voice channel with its own entry but no `voice` key is NOT voice-enabled even if the server's entry is.
+- **Granting a voice channel also grants its text chat.** The notice is posted there and `reply` can answer there, so
+  the entry is a normal text grant too (`requireMention` applies to typed messages in it).
+- **`/access action:grant voice:true`** (or `voice:false`) sets `voice.enabled` on the channel or, with `scope:server`,
+  the server entry, keeping every other voice field. The option exists only on a voice-enabled bot. `list` shows
+  `voice: on`. Removing the grant removes voice with it.
+- **Who may make the bot join** is not in this file: the assistant decides that under its own trust rules.
+- **Opt-out is per person and global:** `/voice optout` (anyone, about themselves), stored in the QA dir.
 
 ## Mention detection
 

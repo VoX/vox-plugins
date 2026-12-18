@@ -118,6 +118,55 @@ The `typing` tool lets the assistant show a typing indicator manually —
 the bot does not auto-type on every inbound message (that made it look
 like it was always responding, even when it wasn't).
 
+## Voice channels
+
+Off unless the bot runs with **`DISCORD_VOICE=1`**. With it off nothing changes: the voice code and
+`@discordjs/voice` (whose DAVE end-to-end-encryption library is a native module) are never imported, the
+`GuildVoiceStates` intent is not requested, and none of the tools or commands below exist. The design, the
+reviewed decisions and the Phase 0 results are in [PLAN-voice-channels.md](./PLAN-voice-channels.md).
+
+| Tool | Purpose |
+| --- | --- |
+| `voice_join` | Join a voice channel (not stage). Needs voice enabled for it in `access.json` and the bot's View Channel, Connect, Speak and Send Messages there; missing ones are named. Posts the notice in the channel's text chat **before** it listens, and leaves if the notice cannot be posted. One connection per server. |
+| `voice_leave` | Leave (optional `guild_id`). |
+| `voice_status` | Connections, who is present, listening mode, playing/queued, latencies, recent errors, minutes transcribed today. |
+| `voice_speak` | Say something (Gemini TTS, streamed). `text` ≤ 2000 chars with `<sigh>`/`<short pause>`-style tags and CAPS for stress; `style` = one short phrase; `to_user_id`, `in_reply_to`, `interrupt`. Mirrors the words into the text chat. |
+| `voice_play` | Play a file under the voice media roots, or an https URL (public address at connect time, https-only redirects, ≤ 25 MB). `volume` 0-2, capped at 10 minutes. |
+| `voice_stop` | Stop and clear the queue. |
+
+**Listening.** Speech is captured per speaker, cut at 0.8 s of silence, transcribed (Gemini, with the bot's names as
+a hint) and delivered to the assistant only when it names the bot (`voice.names`, fuzzy-matched) or comes from the
+person it just answered within 30 s of the answer ending. Delivered messages carry `voice="1"` and a `v-…`
+message id; `react`/`edit_message`/`pin`/delete/download refuse a `v-` id, and `reply` with `reply_to: v-…` sends
+without a quote. Bots and opted-out people are never transcribed. The person being answered can interrupt (0.4 s).
+The bot leaves after 2 minutes alone, 30 minutes idle, or when voice access is removed, and tells the assistant.
+
+**`/voice`** (registered only with `DISCORD_VOICE=1`; anyone, about themselves): `optout` (stops capture at once,
+including mid-sentence), `optin`, `forget` (deletes your QA records and audio now), `status`.
+
+**QA log.** Every utterance, transcript, decision, delivery, response and playback is written as JSON lines to
+`<QA dir>/voice-qa.jsonl` (0600, kept `DISCORD_VOICE_QA_DAYS`, default 30). The QA dir defaults to
+`~/.local/state/claude-voice/<BOT_SESSION_NAME>/` and is **refused inside any git work tree**. Report:
+`bun tools/voice-qa-report.ts --since 24h [--channel <id>] [--redact] [--out <file>]` writes a timeline, totals and
+six flags (missed, possible false negative, possible false positive, unprompted, slow, hearing trouble) into the QA
+dir; `--redact` (always, when the bot runs it) hides unaddressed speech from anyone but the owner.
+
+| Env | Default |
+| --- | --- |
+| `DISCORD_VOICE` | off; `1` turns voice on |
+| `DISCORD_VOICE_KEY_FILE` | none: a 0600 file with `GEMINI_API_KEY=…` (read per call, sent only as the `x-goog-api-key` header). Without it the bot can join and play files but not speak or listen. |
+| `DISCORD_VOICE_QA_DIR` / `_QA_DAYS` / `_QA_AUDIO_DAYS` | `~/.local/state/claude-voice/<bot>/` / 30 / 7 |
+| `DISCORD_VOICE_STT_MODEL` | `gemini-3.5-flash-lite` |
+| `DISCORD_VOICE_TTS_MODEL` / `_TTS_VOICE` / `_TTS_STYLE` | `gemini-3.8-flash-lite-tts` / `Leda` / `dry deadpan, a little weary, quick` |
+| `DISCORD_VOICE_DAILY_MINUTES` | 120 transcribed minutes per UTC day, then listening pauses |
+| `DISCORD_VOICE_FFMPEG` | `ffmpeg` on `PATH` |
+| `DISCORD_VOICE_MEDIA_ROOTS` | extra `:`-separated roots for `voice_play` paths (defaults: `<bot dir>/media`, `$TMPDIR/claude-<uid>`); `DISCORD_VOICE_MEDIA_ROOTS_ONLY=1` drops the defaults |
+| `DISCORD_VOICE_DIGEST` / `_DIGEST_DAYS` | off / 14: a daily counts-only QA digest DM to `DISCORD_OWNER_ID` (no transcript text) |
+
+Turn records in the QA log come from the presence file the hooks already write, so they need
+`DISCORD_PRESENCE_ACTIVITY=1` or `DISCORD_PRESENCE_TYPING=1`; without them the report cannot tell "not processed"
+from "processed, no answer". `voice/spike/phase0.ts` is the Phase 0 spike against a separate test application.
+
 ## Attachments
 
 Attachments are **not** auto-downloaded. The `<channel>` notification lists
@@ -299,6 +348,17 @@ portal; if Discord refuses, the error says so and a prefix `query` works
 without it.
 
 ## Changelog
+
+### Unreleased (branch `feat/voice-channels`)
+- **Voice channels, opt-in per bot with `DISCORD_VOICE=1`** (off: no import, no intent, no tools, no command). Six
+  tools (`voice_join`, `voice_leave`, `voice_status`, `voice_speak`, `voice_play`, `voice_stop`), `/voice
+  optout|optin|forget|status`, a `voice` object on `access.json` entries and a `voice` option on `/access`. Listening
+  starts only after the notice is posted; opt-out stops capture immediately; delivery is name/follow-up only, merged,
+  rate-capped and dunk-aware; TTS is streamed through the Gemini Interactions API; `voice_play` paths are root- and
+  state-dir-checked and URLs are https-only with a connect-time public-address check. A QA log outside any git work
+  tree, a report with six flags, barge-in, auto-leave, a crash-safe rejoin rule, a daily cap and an optional
+  counts-only digest. New dependency `@discordjs/voice` 0.19.2 (pinned; brings `@snazzah/davey`). See
+  [Voice channels](#voice-channels).
 
 ### 0.8.6
 - **Admin tools:** `fetch_reactions`, `get_member`, `list_members`, `create_channel`, `edit_channel`, `delete_channel`, `create_thread`, `delete_message`, `bulk_delete`, `add_role`, `remove_role`, `timeout_member`, `kick_member`, `ban_member`, `unban_member`, `set_nickname`. Channel-scoped tools use the same allowlist as `reply`; guild-scoped ones need a server grant. Every call checks the bot's permissions and role hierarchy first and returns a readable refusal. See [Admin tools](#admin-tools).
