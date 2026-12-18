@@ -134,7 +134,7 @@ reviewed decisions and the Phase 0 results are in [PLAN-voice-channels.md](./PLA
 | `voice_play` | Play a file under the voice media roots, or an https URL (public address at connect time, https-only redirects, ≤ 25 MB, downloaded in full when its turn comes, 60 s deadline). `volume` 0-2, capped at 10 minutes. A queued item that does not start in 15 s or stalls for 10 s is skipped. |
 | `voice_stop` | Stop and clear the queue. |
 
-**Listening.** Speech is captured per speaker, cut at 0.8 s of silence, transcribed (Gemini, with the bot's names as
+**Listening.** Speech is captured per speaker, cut at 1.5 s of silence, transcribed (Gemini, with the bot's names as
 a hint) and delivered to the assistant only when it names the bot (`voice.names` plus the bot's username and display
 name — not its server nickname; names under 4 letters or common words are ignored; with no usable name at all the
 bot joins speak-only and says why) or comes from someone it just answered aloud, from the moment that answer is heard
@@ -181,6 +181,9 @@ but the owner behind a salted hash.
 | `DISCORD_VOICE_STATE_DIR` | `~/.local/state/claude-voice-state/<bot>/` (opt-outs, rejoin marker) |
 | `DISCORD_VOICE_STT_MODEL` | `gemini-3.5-flash-lite` |
 | `DISCORD_VOICE_TTS_MODEL` / `_TTS_VOICE` / `_TTS_STYLE` | `gemini-3.8-flash-lite-tts` / `Leda` / `dry deadpan, a little weary, quick` |
+| `DISCORD_VOICE_DELIVER` | `addressed`; `all` hands the assistant everything said (no name needed) in every voice channel whose own entry does not set `deliver`. The notice says so, and everything said costs a turn |
+| `DISCORD_VOICE_SILENCE_MS` | 1500: the silence that ends an utterance |
+| `DISCORD_VOICE_MERGE_MS` | 2500: utterances from one speaker closer than this arrive as one message |
 | `DISCORD_VOICE_DAILY_MINUTES` | 120 transcribed minutes per UTC day, then listening pauses |
 | `DISCORD_VOICE_FFMPEG` | `ffmpeg` on `PATH` |
 | `DISCORD_VOICE_MEDIA_ROOTS` | extra `:`-separated roots for `voice_play` paths (default: `<bot dir>/media` only); `DISCORD_VOICE_MEDIA_ROOTS_ONLY=1` drops the default |
@@ -380,6 +383,16 @@ portal; if Discord refuses, the error says so and a prefix `query` works
 without it.
 
 ## Changelog
+
+### 0.9.1 (2026-12-18): deliver everything, longer pauses
+
+From the first real call:
+- **`deliver: "all"`** (per channel, or bot-wide with `DISCORD_VOICE_DELIVER=all`): everything said reaches the
+  assistant, no name needed, marked `addressed` and `people_present` so it can tell what was meant for it. The notice
+  says so first, and anyone told only the narrower terms is told again before their speech is delivered.
+- **Fewer cut-off messages:** an utterance ends after 1.5 s of silence (was 0.8) and one speaker's utterances up to
+  2.5 s apart arrive as one message (was 1.2): `DISCORD_VOICE_SILENCE_MS`, `DISCORD_VOICE_MERGE_MS`. A bare name no
+  longer forces an early delivery while the question is still being said.
 
 ### 0.9.0 (2026-12-18): voice channels
 - **Voice channels, opt-in per bot with `DISCORD_VOICE=1`** (off: no import, no intent, no tools, no command). Six

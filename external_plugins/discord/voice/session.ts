@@ -28,14 +28,13 @@ import { classifyTranscript, stripTtsTags, synthesizeStream, transcribe, validat
 import { playArgs, ttsArgs, transcode, clampVolume, type Transcode, type FdInput } from './ffmpeg'
 import { checkPlayPath, checkPlayUrl, PLAY_DOWNLOAD_DEADLINE_MS } from './media'
 import { chunkForTts, estimateSpeechSeconds, MAX_SPEAK_CHARS } from './text'
-import { DeliveryPlanner, FOLLOWUP_MS, MERGE_GAP_MS, type DeliveryGroup, type Fragment } from './planner'
+import { DeliveryPlanner, FOLLOWUP_MS, type DeliveryGroup, type Fragment } from './planner'
 import { resolveVoicePolicy, voiceSpeakerAllowed, type VoicePolicy } from './access'
 import type { VoiceConfig } from './config'
 import type { QaKind, QaLog } from './qa'
 import type { VoiceIdAllocator } from './ids'
 import type { DiscordSide, VConn, VoiceLib, VPlayer, VReceiveStream, VResource } from './types'
 
-export const SILENCE_MS = 800
 export const MIN_UTTERANCE_MS = 400
 export const MAX_UTTERANCE_PACKETS = 3000          // 60 s of 20 ms frames
 export const BARGE_IN_PACKETS = 20                 // 0.4 s of continuous speech
@@ -69,7 +68,7 @@ export const MAX_MESSAGE_CHARS = 2000
 export const WIDEN_ERROR_GAP_MS = 10 * 60_000
 
 /** What a person was told, and when: a notice counts only if it covers what is recorded NOW. */
-export type NoticeEntry = { at: number; qa: boolean; qaAudio: boolean }
+export type NoticeEntry = { at: number; qa: boolean; qaAudio: boolean; all?: boolean }
 
 export type SttJob = {
   id: string
@@ -173,7 +172,8 @@ type PlayItem = {
 }
 
 /** What the posted notice told people. Changes that record more need a new notice first. */
-type Consent = { listen: boolean; qa: boolean; qaAudio: boolean }
+/** What the posted notice covers. `all`: everything said is handed to the assistant, not only what is said to it. */
+type Consent = { listen: boolean; qa: boolean; qaAudio: boolean; all: boolean }
 
 const ALWAYS_LOGGED: ReadonlySet<QaKind> = new Set<QaKind>(['session', 'error'])
 
@@ -186,11 +186,11 @@ export class VoiceSession {
   player: VPlayer
   policy: VoicePolicy
   listening = false
-  listenMode: 'addressed' | 'off' = 'off'
+  listenMode: 'addressed' | 'everything' | 'off' = 'off'
   noticeText = ''
   left = false
   lastActivity: number
-  consent: Consent = { listen: false, qa: true, qaAudio: false }
+  consent: Consent = { listen: false, qa: true, qaAudio: false, all: false }
 
   private ctx: SessionCtx
   /** True until listening starts (joiners are queued for their notice). */
@@ -246,8 +246,11 @@ export class VoiceSession {
       now: ctx.now,
       setTimer: ctx.setTimer,
       clearTimer: ctx.clearTimer,
+      mergeMs: ctx.config.mergeMs,
+      // The consent, not the setting: nothing unaddressed is delivered before the notice that says so is up.
+      everything: () => this.consent.all,
       speakerBusy: (u, from, to) => {
-        const lo = from - MERGE_GAP_MS, hi = to + MERGE_GAP_MS
+        const lo = from - ctx.config.mergeMs, hi = to + ctx.config.mergeMs
         const o = this.open.get(u)
         if (o && !o.closed && o.startedAt >= lo && o.startedAt <= hi) return true
         return (this.inflight.get(u) ?? []).some(x => x.end >= lo && x.start <= hi)
@@ -294,8 +297,11 @@ export class VoiceSession {
     const name = this.botLabel()
     const logged = c.qa ? ` and logged for review for ${this.ctx.config.qaDays} days` : ''
     const audio = c.qaAudio ? ` Audio is recorded for ${this.ctx.config.qaAudioDays} days.` : ''
+    const kept = c.all
+      ? `all of it is sent to ${name} and becomes part of its conversation history, whether or not you say its name.`
+      : `what's said to ${name} also becomes part of its conversation history.`
     return `${name} is in this voice channel. Everything said here is transcribed (by Google)${logged}; ` +
-      `what's said to ${name} also becomes part of its conversation history.${audio} \`/voice optout\` to be excluded.`
+      `${kept}${audio} \`/voice optout\` to be excluded.`
   }
 
   speakOnlyNotice(): string {
@@ -307,7 +313,7 @@ export class VoiceSession {
     const c = this.consent
     return `<@${userId}> heads up: ${name} is listening here — speech is transcribed (by Google)` +
       `${c.qa ? ` and logged for ${this.ctx.config.qaDays} days` : ''}${c.qaAudio ? `, and audio is recorded for ${this.ctx.config.qaAudioDays} days` : ''}; ` +
-      `what's said to ${name} joins its conversation history. \`/voice optout\` to be excluded.`
+      `${c.all ? `all of it is sent to ${name} and joins` : `what's said to ${name} joins`} its conversation history. \`/voice optout\` to be excluded.`
   }
 
   private noticeKey(userId: string): string {
@@ -318,12 +324,12 @@ export class VoiceSession {
     const e = this.ctx.noticeShown.get(this.noticeKey(userId))
     if (!e || this.ctx.now() - e.at >= NOTICE_TTL_MS) return false
     // Told under narrower terms (no logging, no audio) is not told about what is recorded now.
-    return (!this.consent.qa || e.qa) && (!this.consent.qaAudio || e.qaAudio)
+    return (!this.consent.qa || e.qa) && (!this.consent.qaAudio || e.qaAudio) && (!this.consent.all || e.all === true)
   }
 
   /** Record that this person has now been told, and what about (the current consent). */
   private markNoticed(userId: string): void {
-    this.ctx.noticeShown.set(this.noticeKey(userId), { at: this.ctx.now(), qa: this.consent.qa, qaAudio: this.consent.qaAudio })
+    this.ctx.noticeShown.set(this.noticeKey(userId), { at: this.ctx.now(), qa: this.consent.qa, qaAudio: this.consent.qaAudio, all: this.consent.all })
   }
 
   /** Who and what a session record may name: nothing about people when the channel keeps no QA log. */
@@ -331,9 +337,18 @@ export class VoiceSession {
     return this.consent.qa ? { present, ...(notice !== undefined ? { notice } : {}) } : {}
   }
 
-  /** Listening needs a key AND at least one usable spoken name: otherwise everything is sent and nothing can be addressed. */
+  /**
+   * Listening needs a key AND, unless everything is delivered, at least one usable spoken name: otherwise
+   * everything is sent and nothing can be addressed.
+   */
   private wanted(p: VoicePolicy = this.policy): Consent {
-    return { listen: p.settings.deliver === 'addressed' && this.ctx.keyConfigured() && this.names(p).length > 0, qa: p.settings.qa, qaAudio: p.settings.qaAudio }
+    const all = p.settings.deliver === 'all'
+    const listen = p.settings.deliver !== 'off' && this.ctx.keyConfigured() && (all || this.names(p).length > 0)
+    return { listen, qa: p.settings.qa, qaAudio: p.settings.qaAudio, all: all && listen }
+  }
+
+  private modeName(): 'addressed' | 'everything' | 'off' {
+    return !this.consent.listen ? 'off' : this.consent.all ? 'everything' : 'addressed'
   }
 
   // ── join ──────────────────────────────────────────────────────────────────────────────────────────
@@ -380,10 +395,11 @@ export class VoiceSession {
 
     // No usable spoken name: everything would be sent to Google and logged, and nothing could ever be
     // addressed. Join speak-only and say why.
-    const noNames = opts.listen && this.names().length === 0
+    const noNames = opts.listen && this.policy.settings.deliver !== 'all' && this.names().length === 0
     const listen = opts.listen && !noNames
-    this.consent = { ...this.wanted(), listen }
-    this.listenMode = listen ? 'addressed' : 'off'
+    const w = this.wanted()
+    this.consent = { ...w, listen, all: w.all && listen }
+    this.listenMode = this.modeName()
     // The listening notice pings everyone already here, as a late joiner's does.
     this.noticeText = listen ? `${humans.map(u => `<@${u}>`).join(' ')}${humans.length ? ' ' : ''}${this.fullNotice()}` : this.speakOnlyNotice()
     try {
@@ -471,7 +487,7 @@ export class VoiceSession {
     if (this.ctx.capReached()) { this.trackUnsubscribed(userId, 'cap'); this.notifyCap(); return }
     if (this.ctx.userCapReached(userId)) { this.trackUnsubscribed(userId, 'user_cap'); return }
 
-    const stream = this.conn.subscribe(userId, SILENCE_MS)
+    const stream = this.conn.subscribe(userId, this.ctx.config.silenceMs)
     const now = this.ctx.now()
     const u: OpenUtt = { userId, stream, writer: new OggOpusWriter(), startedAt: now, lastPacketAt: now, run: 0, preReady: 0, decryptError: null, discard: false, closed: false, botCheck: null }
     this.open.set(userId, u)
@@ -505,7 +521,7 @@ export class VoiceSession {
     const un = this.unsub.get(userId)
     if (un) {
       if (un.timer !== null) this.ctx.clearTimer(un.timer)
-      un.timer = this.ctx.setTimer(() => this.closeUnsubscribed(userId), SILENCE_MS)
+      un.timer = this.ctx.setTimer(() => this.closeUnsubscribed(userId), this.ctx.config.silenceMs)
     }
     if (this.bargePaused === userId) {
       if (this.bargeTimer !== null) this.ctx.clearTimer(this.bargeTimer)
@@ -527,7 +543,7 @@ export class VoiceSession {
     const un = this.unsub.get(userId)
     if (!un) return
     this.unsub.delete(userId)
-    const end = this.ctx.now() - SILENCE_MS
+    const end = this.ctx.now() - this.ctx.config.silenceMs
     const duration = Math.max(0, end - un.startedAt)
     if (un.reason === 'optout') {
       // Opted out: user id, start, length. No transcript, no STT call, no utterance record.
@@ -718,7 +734,8 @@ export class VoiceSession {
       this.qa('outcome', { id, user_id: userId, outcome: 'dropped:echo' })
       return
     }
-    const f: Fragment = { id, userId, user: this.ctx.discord.username(userId), start, end, text, nameMatched: m.verdict === 'addressed' }
+    const f: Fragment = { id, userId, user: this.ctx.discord.username(userId), start, end, text, nameMatched: m.verdict === 'addressed',
+      nameOnly: m.verdict === 'addressed' && !!m.window && m.words <= m.window.split(' ').length }
     this.planner.add(f)
   }
 
@@ -730,6 +747,8 @@ export class VoiceSession {
     const meta: Record<string, string> = {
       chat_id: this.channelId, message_id: msgId, user: g.user, user_id: g.userId,
       ts: iso(first.start), voice: '1', duration_ms: String(Math.round(last.end - first.start)),
+      // Only where everything is delivered: was this said to the bot, and how many people could it have been to?
+      ...(this.consent.all ? { addressed: g.addressedBy === 'none' ? 'no' : g.addressedBy, people_present: String(this.humansPresent().length) } : {}),
     }
     // Written BEFORE the send: if delivery hangs or the process dies, the record of the attempt survives.
     this.qa('delivery', {
@@ -1140,7 +1159,7 @@ export class VoiceSession {
       // deliver:"off" (or the key file went away): stop listening now, and say so.
       this.listening = false
       this.listenMode = 'off'
-      this.consent = { ...c, listen: false }
+      this.consent = { ...c, listen: false, all: false }
       for (const u of [...this.open.values()]) { try { u.stream.destroy() } catch {} ; this.closeUtterance(u) }
       this.planner.dropAll('dropped:listening_off')
       this.qa('session', { guild: this.guildId, reason: 'listening_stopped' })
@@ -1150,7 +1169,9 @@ export class VoiceSession {
     // Less logging / no audio: immediately.
     if (c.qa && !want.qa) this.consent = { ...this.consent, qa: false }
     if (c.qaAudio && !want.qaAudio) this.consent = { ...this.consent, qaAudio: false }
-    const more = (want.listen && !c.listen) || (want.qa && !this.consent.qa) || (want.qaAudio && !this.consent.qaAudio)
+    // Back to "only what is said to me": at once.
+    if (c.all && !want.all) { this.consent = { ...this.consent, all: false }; this.listenMode = this.modeName() }
+    const more = (want.all && !this.consent.all) || (want.listen && !c.listen) || (want.qa && !this.consent.qa) || (want.qaAudio && !this.consent.qaAudio)
     if (!more) return
     // Speak-only, and staying so: nobody's speech is recorded, so wider logging applies without a notice —
     // posting the listening notice would claim it is transcribing. If listening is turned on later, the full
@@ -1159,7 +1180,7 @@ export class VoiceSession {
     if (this.renoticing) return
     // More: post the new notice first, then widen.
     this.renoticing = true
-    const next: Consent = { listen: want.listen || this.consent.listen, qa: want.qa, qaAudio: want.qaAudio }
+    const next: Consent = { listen: want.listen || this.consent.listen, qa: want.qa, qaAudio: want.qaAudio, all: want.all }
     try {
       const humans = this.humansPresent()
       const text = `${humans.map(u => `<@${u}>`).join(' ')}${humans.length ? ' ' : ''}${this.fullNotice(next)}`
@@ -1170,8 +1191,9 @@ export class VoiceSession {
       // Only the people who saw THIS notice are told about the wider terms; anyone told earlier under the
       // narrower ones gets a new notice before they are captured again (noticeShownTo checks the terms).
       for (const u of humans) this.markNoticed(u)
-      this.qa('session', { guild: this.guildId, reason: 'notice_reposted', ...this.people(humans, text), listening: next.listen ? 'addressed' : 'off', qa_audio: next.qaAudio })
-      if (next.listen && !this.listening) { this.listening = true; this.listenMode = 'addressed' }
+      this.qa('session', { guild: this.guildId, reason: 'notice_reposted', ...this.people(humans, text), listening: this.modeName(), qa_audio: next.qaAudio })
+      if (next.listen && !this.listening) this.listening = true
+      this.listenMode = this.modeName()
     } catch (e) {
       // Retried every tick; logged at most every 10 minutes.
       const now = this.ctx.now()
@@ -1187,7 +1209,7 @@ export class VoiceSession {
   onTick(): void {
     if (this.left) return
     const now = this.ctx.now()
-    const policy = resolveVoicePolicy(this.ctx.discord.loadAccess(), { id: this.channelId, isThread: false, guildId: this.guildId })
+    const policy = resolveVoicePolicy(this.ctx.discord.loadAccess(), { id: this.channelId, isThread: false, guildId: this.guildId }, this.ctx.config.deliver)
     if (!policy) { void this.leave('access_revoked').catch(e => this.error('leave', String((e as Error)?.message ?? e))); return }
     void this.applyPolicy(policy).catch(e => this.error('policy', String((e as Error)?.message ?? e)))
     if (this.humansPresent().length === 0) {

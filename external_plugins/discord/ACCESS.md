@@ -121,7 +121,9 @@ is turned on per channel or per server with a `voice` object on the same `groups
       "names": ["tinyclaw", "tiny claw"],  // EXTRA spoken names; the bot's own username and display name always
                                            // count too (NOT its server nickname), and ALL go into the transcriber's
                                            // hint. Names under 4 letters, over 3 words or common words are ignored
-      "deliver": "addressed",         // "addressed" = listen; "off" = speak only, never listen
+      "deliver": "addressed",         // "addressed" = only what names the bot (or answers it) reaches the assistant;
+                                      // "all" = everything said does, and the notice says so; "off" = speak only.
+                                      // Absent: DISCORD_VOICE_DELIVER, else "addressed"
       "bargeIn": "answered",          // the person being answered can interrupt; "off" = nobody
       "mirror": true,                 // post what the bot says into the channel's text chat
       "announce": false,              // also SPEAK the notice (it is always posted as text)

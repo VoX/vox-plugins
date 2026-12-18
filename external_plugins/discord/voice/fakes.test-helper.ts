@@ -250,7 +250,9 @@ export function makeHarness(env: Record<string, string> = {}): Harness {
   mkdirSync(media)
   const config = loadVoiceConfig({
     DISCORD_VOICE: '1', DISCORD_VOICE_KEY_FILE: keyFile, DISCORD_VOICE_QA_DIR: join(dir, 'qa'),
-    DISCORD_VOICE_MEDIA_ROOTS: media, DISCORD_VOICE_MEDIA_ROOTS_ONLY: '1', ...env,
+    DISCORD_VOICE_MEDIA_ROOTS: media, DISCORD_VOICE_MEDIA_ROOTS_ONLY: '1',
+    // Pinned: the tests' clock steps were written for these. deliver-all.test.ts covers the shipped defaults.
+    DISCORD_VOICE_SILENCE_MS: '800', DISCORD_VOICE_MERGE_MS: '1200', ...env,
   }, { claudeHome: join(dir, 'bot', '.claude'), home: dir })
   const lib = new FakeLib()
   const discord = new FakeDiscord()

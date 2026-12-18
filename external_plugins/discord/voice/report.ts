@@ -90,7 +90,7 @@ function outcomeOf(m: Model, id: string): string {
   return s(m.outcomes.get(id)?.[0]?.outcome) || '(none)'
 }
 
-/** When the person actually stopped talking: the last audio packet (the record's end is 0.8 s of silence later). */
+/** When the person actually stopped talking: the last audio packet (the record's end is the silence cutoff later). */
 function speechEnd(u: QaRecord): number {
   return Date.parse(s(u.last_packet) || s(u.end))
 }
@@ -161,6 +161,7 @@ export function computeFlags(all: QaRecord[], o: ReportOptions): { flags: Flag[]
     const id = s(d.delivery_id)
     const firstUtt = s(((d.utterance_ids as string[] | undefined) ?? [])[0])
     if (outcomeOf(m, firstUtt) === 'deliver_failed') { failedSend.push(id); continue }
+    if (d.addressed_by === 'none') continue   // deliver "all": overheard, not asked. Silence is a right answer
     const resp = responseFor(m, id)
     if (resp && t(resp) - t(d) <= MISSED_MS) continue
     if (o.now - t(d) < MISSED_MS) continue   // too recent to judge

@@ -221,7 +221,7 @@ export class VoiceRuntime {
     if (!info) throw new Error(`channel ${channelId} not found, or not one I can see`)
     if (info.kind === 'stage') throw new Error('stage channels are not supported (v1 joins voice channels only)')
     if (info.kind !== 'voice') throw new Error(`<#${channelId}> is not a voice channel`)
-    const policy = resolveVoicePolicy(this.deps.discord.loadAccess(), { id: channelId, isThread: false, guildId: info.guildId })
+    const policy = resolveVoicePolicy(this.deps.discord.loadAccess(), { id: channelId, isThread: false, guildId: info.guildId }, this.config.deliver)
     if (!policy) throw new Error(`voice is not enabled for <#${channelId}> — the owner turns it on with /access (voice:true) or voice.enabled in access.json`)
     if (info.missingPerms.length) throw new Error(`missing permissions in <#${channelId}>: ${info.missingPerms.join(', ')}`)
     const existing = this.sessions.get(info.guildId)
@@ -230,7 +230,7 @@ export class VoiceRuntime {
       throw new Error(`already in <#${existing.channelId}> in this server (one connection per server) — voice_leave first`)
     }
     if (policy.settings.context) this.deps.log('voice: voice.context is set but context lines are not built (decision 4: off); ignoring')
-    const wantsListen = policy.settings.deliver === 'addressed'
+    const wantsListen = policy.settings.deliver !== 'off'
     const listen = wantsListen && this.keyConfigured() && !this.optoutsBroken
     const s = new VoiceSession(this.ctx(), { guildId: info.guildId, channelId, name: info.name }, policy)
     this.sessions.set(info.guildId, s)
@@ -389,7 +389,7 @@ export class VoiceRuntime {
       }
       case 'status': {
         const s = guildId ? this.sessions.get(guildId) : undefined
-        const where = s ? `I'm in <#${s.channelId}> here, listening: ${s.listening ? 'addressed' : 'off'}.` : "I'm not in a voice channel in this server."
+        const where = s ? `I'm in <#${s.channelId}> here, listening: ${s.listening ? s.listenMode : 'off'}.` : "I'm not in a voice channel in this server."
         return `${where} You are ${this.optouts.has(userId) ? 'OPTED OUT' : 'not opted out'}. ` +
           `While I listen, speech is transcribed by Google and logged for ${this.config.qaDays} days; what's said to me also goes into my conversation history. ` +
           '`/voice optout`, `/voice optin`, `/voice forget`.'
@@ -407,7 +407,7 @@ export class VoiceRuntime {
       const q = s.queueInfo()
       const present = s.humansPresent().map(u => this.deps.discord.username(u))
       lines.push(
-        `<#${s.channelId}> (guild ${s.guildId}) — joined ${Math.round((this.now() - s.joinedAt) / 60_000)} min ago; listening: ${s.listening ? 'addressed' : 'off'}`,
+        `<#${s.channelId}> (guild ${s.guildId}) — joined ${Math.round((this.now() - s.joinedAt) / 60_000)} min ago; listening: ${s.listening ? s.listenMode : 'off'}`,
         `  present: ${present.length ? present.join(', ') : '(nobody)'}`,
         `  playing: ${q.current ?? '(nothing)'}; queued: ${q.queued}`,
         `  latency: first audio p50 ${p50(s.recentFirstAudio)} ms; STT p50 ${p50(s.recentStt)} ms`,

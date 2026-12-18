@@ -10,12 +10,17 @@
 
 import { resolveChannelPolicy, type ChannelRef, type GroupPolicyLike } from '../lib'
 
+export type DeliverMode = 'addressed' | 'all' | 'off'
+
 export type VoiceSettings = {
   enabled: boolean
   /** Spoken names that count as addressing the bot. null = derive from the bot's username/display name. */
   names: string[] | null
-  /** 'addressed' = listen, deliver speech that names the bot (plus follow-ups). 'off' = speak only, never listen. */
-  deliver: 'addressed' | 'off'
+  /**
+   * 'addressed' = listen, deliver speech that names the bot (plus follow-ups). 'all' = deliver everything said,
+   * no name needed (the notice says so). 'off' = speak only, never listen.
+   */
+  deliver: DeliverMode
   bargeIn: 'answered' | 'off'
   mirror: boolean
   announce: boolean
@@ -39,8 +44,12 @@ export const VOICE_DEFAULTS: VoiceSettings = {
 
 const bool = (v: unknown, d: boolean) => (typeof v === 'boolean' ? v : d)
 
-/** Parse a raw `voice` object. Unknown or wrongly-typed fields fall back to their defaults, never to "on". */
-export function parseVoiceSettings(raw: unknown): VoiceSettings {
+/**
+ * Parse a raw `voice` object. Unknown or wrongly-typed fields fall back to their defaults, never to "on".
+ * `deliverDefault` (DISCORD_VOICE_DELIVER) applies only where the entry has no `deliver` at all: an entry's own
+ * value always wins, and an unrecognised one means 'addressed', not the bot-wide default.
+ */
+export function parseVoiceSettings(raw: unknown, deliverDefault: DeliverMode = VOICE_DEFAULTS.deliver): VoiceSettings {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ...VOICE_DEFAULTS }
   const r = raw as Record<string, unknown>
   const names = Array.isArray(r.names)
@@ -50,7 +59,7 @@ export function parseVoiceSettings(raw: unknown): VoiceSettings {
     // Strictly `true`: a hand-edited "enabled": "yes" must not turn on a microphone.
     enabled: r.enabled === true,
     names: names && names.length > 0 ? names : null,
-    deliver: r.deliver === 'off' ? 'off' : 'addressed',
+    deliver: r.deliver === undefined ? deliverDefault : r.deliver === 'off' || r.deliver === 'all' ? r.deliver : 'addressed',
     bargeIn: r.bargeIn === 'off' ? 'off' : 'answered',
     mirror: bool(r.mirror, VOICE_DEFAULTS.mirror),
     announce: bool(r.announce, VOICE_DEFAULTS.announce),
@@ -71,12 +80,12 @@ export type VoicePolicy = {
 type AccessLike = { dmPolicy?: string; groups?: Record<string, GroupPolicyLike> | null; guilds?: Record<string, GroupPolicyLike> | null }
 
 /** The voice policy for a voice channel, or null when voice is not enabled there. */
-export function resolveVoicePolicy(access: AccessLike, ref: ChannelRef): VoicePolicy | null {
+export function resolveVoicePolicy(access: AccessLike, ref: ChannelRef, deliverDefault?: DeliverMode): VoicePolicy | null {
   // dmPolicy "disabled" drops EVERYTHING, guild channels included (ACCESS.md): it is the kill switch for voice too.
   if (access.dmPolicy === 'disabled') return null
   const resolved = resolveChannelPolicy(access, ref)
   if (!resolved) return null
-  const settings = parseVoiceSettings(resolved.policy.voice)
+  const settings = parseVoiceSettings(resolved.policy.voice, deliverDefault)
   if (!settings.enabled) return null
   return { settings, allowFrom: resolved.policy.allowFrom ?? [], source: resolved.source, key: resolved.key }
 }

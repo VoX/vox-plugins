@@ -8,6 +8,7 @@
 import { existsSync, mkdirSync, chmodSync, realpathSync, statSync } from 'fs'
 import { homedir } from 'os'
 import { dirname, isAbsolute, join, resolve } from 'path'
+import type { DeliverMode } from './access'
 
 export type VoiceConfig = {
   /** DISCORD_VOICE=1. With it off nothing else in voice/ is imported (server.ts gates the dynamic import). */
@@ -30,6 +31,12 @@ export type VoiceConfig = {
   ttsStyle: string
   /** Transcribed minutes per UTC day before listening pauses (decision 7: 120). */
   dailyMinutes: number
+  /** What reaches the assistant where a channel's own voice entry does not say (`deliver`). */
+  deliver: DeliverMode
+  /** Silence that ends an utterance. Longer = fewer sentences cut at a pause, and a slower answer. */
+  silenceMs: number
+  /** Utterances from one speaker less than this apart are delivered as one message. Never under silenceMs. */
+  mergeMs: number
   ffmpegPath: string
   /** Roots voice_play may read files from. Each is realpath'd at check time. */
   mediaRoots: string[]
@@ -55,6 +62,8 @@ export type ConfigContext = {
 }
 
 export function loadVoiceConfig(env: Record<string, string | undefined>, ctx: ConfigContext): VoiceConfig {
+  const silenceMs = num(env.DISCORD_VOICE_SILENCE_MS, 1500, 300, 5000)
+  const deliver = env.DISCORD_VOICE_DELIVER?.trim().toLowerCase()
   const home = ctx.home ?? homedir()
   const bot = safeName(ctx.botName ?? env.BOT_SESSION_NAME ?? 'default')
   const qaDir = env.DISCORD_VOICE_QA_DIR?.trim() || join(home, '.local', 'state', 'claude-voice', bot)
@@ -78,6 +87,11 @@ export function loadVoiceConfig(env: Record<string, string | undefined>, ctx: Co
     ttsVoice: env.DISCORD_VOICE_TTS_VOICE?.trim() || 'Leda',
     ttsStyle: env.DISCORD_VOICE_TTS_STYLE !== undefined ? env.DISCORD_VOICE_TTS_STYLE.trim() : 'dry deadpan, a little weary, quick',
     dailyMinutes: num(env.DISCORD_VOICE_DAILY_MINUTES, 120, 0, 24 * 60),
+    deliver: deliver === 'all' || deliver === 'off' ? deliver : 'addressed',
+    // First real call (2026-12-18): "tinyclaw" … 1.2 s … 1.7 s … "how many milligrams are in a gram" went out as
+    // three messages at 0.8 s / 1.2 s.
+    silenceMs,
+    mergeMs: Math.max(silenceMs, num(env.DISCORD_VOICE_MERGE_MS, 2500, 300, 10_000)),
     ffmpegPath: env.DISCORD_VOICE_FFMPEG?.trim() || 'ffmpeg',
     mediaRoots: env.DISCORD_VOICE_MEDIA_ROOTS_ONLY === '1' ? extraRoots : [...defaultRoots, ...extraRoots],
     digest: env.DISCORD_VOICE_DIGEST === '1',
