@@ -21,7 +21,8 @@ export async function createVoiceRuntime(o: {
   hooks: ServerHooks
   env: Record<string, string | undefined>
   claudeHome: string
-  stateDir: string
+  /** voice.json's dir. Default: the QA dir (outside every git work tree). */
+  stateDir?: string
   presenceFile: string | null
   pluginDir: string
   log(msg: string): void

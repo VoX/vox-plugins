@@ -44,17 +44,21 @@ export type PlannerDeps = {
   now(): number
   setTimer(fn: () => void, ms: number): unknown
   clearTimer(t: unknown): void
-  /** True if this speaker has an utterance that started at or after `since` and has no transcript yet. */
-  speakerBusy(userId: string, since: number): boolean
+  /**
+   * True if this speaker has an utterance still open or still in STT that lies within MERGE_GAP_MS of the
+   * held span [from, to] — before it (an older utterance whose STT is slower) or after it (a newer one).
+   */
+  speakerBusy(userId: string, from: number, to: number): boolean
   dunk(): DunkLike
   /** The person being answered and until when (Infinity while the answer is still playing). */
   followup(): { userId: string; until: number } | null
   /** Write the delivery record, send the notification. Resolves true if it was handed to Claude. */
   deliver(group: DeliveryGroup): Promise<boolean>
-  outcome(id: string, outcome: string): void
+  /** userId: the speaker, so every outcome record names whose speech it was (for /voice forget). */
+  outcome(id: string, outcome: string, userId: string): void
 }
 
-type Held = { fragments: Fragment[]; lastEnd: number; timer: unknown }
+type Held = { fragments: Fragment[]; firstStart: number; lastEnd: number; timer: unknown }
 
 export class DeliveryPlanner {
   private held = new Map<string, Held>()
@@ -65,30 +69,45 @@ export class DeliveryPlanner {
     this.deps = deps
   }
 
-  /** A transcript that survived classification (not empty/noise/hallucination). */
+  /**
+   * A transcript that survived classification. Joins a held group from the same speaker if it lies within
+   * MERGE_GAP_MS of it on EITHER side — STT can finish out of order — and is kept in speaking order.
+   */
   add(f: Fragment): void {
     const h = this.held.get(f.userId)
-    if (h && f.start - h.lastEnd < MERGE_GAP_MS) {
+    if (h && f.start - h.lastEnd < MERGE_GAP_MS && h.firstStart - f.end < MERGE_GAP_MS) {
       h.fragments.push(f)
+      h.fragments.sort((a, b) => a.start - b.start)
+      h.firstStart = Math.min(h.firstStart, f.start)
       h.lastEnd = Math.max(h.lastEnd, f.end)
       this.schedule(f.userId, h)
       return
     }
-    if (h) this.flushNow(f.userId)
-    const fresh: Held = { fragments: [f], lastEnd: f.end, timer: null }
+    if (h) void this.flushNow(f.userId)
+    const fresh: Held = { fragments: [f], firstStart: f.start, lastEnd: f.end, timer: null }
     this.held.set(f.userId, fresh)
     this.schedule(f.userId, fresh)
   }
 
-  /** A newer utterance from this speaker ended without a transcript (dropped): re-check a held group. */
+  /** An utterance from this speaker ended without a transcript (dropped): re-check a held group. */
   poke(userId: string): void {
     const h = this.held.get(userId)
     if (h) this.schedule(userId, h)
   }
 
-  /** Flush everything now (session ending). */
-  flushAll(): Promise<void> {
-    return Promise.all([...this.held.keys()].map(u => this.flushNow(u))).then(() => {})
+  /** Discard a speaker's held fragments with `outcome` (opt-out): nothing held is ever delivered afterwards. */
+  dropUser(userId: string, outcome: string): number {
+    const h = this.held.get(userId)
+    if (!h) return 0
+    this.held.delete(userId)
+    if (h.timer !== null) this.deps.clearTimer(h.timer)
+    for (const f of h.fragments) this.deps.outcome(f.id, outcome, f.userId)
+    return h.fragments.length
+  }
+
+  /** Discard everything held (the session is leaving): leaving never flushes speech to Claude. */
+  dropAll(outcome: string): void {
+    for (const u of [...this.held.keys()]) this.dropUser(u, outcome)
   }
 
   pending(): number {
@@ -103,7 +122,7 @@ export class DeliveryPlanner {
       // A newer utterance from the same speaker started inside the gap and is still being transcribed:
       // wait for it (add() or poke() reschedules). Bounded: that utterance ends within 60 s and its STT
       // within 10 s, and either path calls back here.
-      if (this.deps.speakerBusy(userId, h.lastEnd) ) return
+      if (this.deps.speakerBusy(userId, h.firstStart, h.lastEnd)) return
       void this.flushNow(userId)
     }, wait)
   }
@@ -113,11 +132,11 @@ export class DeliveryPlanner {
     if (!h) return
     this.held.delete(userId)
     if (h.timer !== null) this.deps.clearTimer(h.timer)
-    const frags = h.fragments
+    const frags = [...h.fragments].sort((a, b) => a.start - b.start)
     const nameMatched = frags.some(f => f.nameMatched)
     const fu = this.deps.followup()
     const followup = !nameMatched && fu !== null && fu.userId === userId && frags[0]!.start <= fu.until
-    const each = (o: string) => { for (const f of frags) this.deps.outcome(f.id, o) }
+    const each = (o: string) => { for (const f of frags) this.deps.outcome(f.id, o, f.userId) }
     if (!nameMatched && !followup) return each('not_addressed')
     if (voiceDunkVerdict(this.deps.dunk(), nameMatched) === 'dunked') return each('dunked')
     const now = this.deps.now()
@@ -127,7 +146,7 @@ export class DeliveryPlanner {
     try {
       ok = await this.deps.deliver({ userId, user: frags[0]!.user, fragments: frags, addressedBy: nameMatched ? 'name' : 'followup' })
     } catch { ok = false }
-    this.deps.outcome(frags[0]!.id, ok ? 'delivered' : 'deliver_failed')
-    for (const f of frags.slice(1)) this.deps.outcome(f.id, `merged_into:${frags[0]!.id}`)
+    this.deps.outcome(frags[0]!.id, ok ? 'delivered' : 'deliver_failed', userId)
+    for (const f of frags.slice(1)) this.deps.outcome(f.id, `merged_into:${frags[0]!.id}`, userId)
   }
 }

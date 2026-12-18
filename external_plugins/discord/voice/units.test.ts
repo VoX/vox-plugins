@@ -212,11 +212,11 @@ describe('QA log', () => {
     q.saveAudio('a_old', Buffer.from('x')); q.saveAudio('a_new', Buffer.from('y'))
     const old = (now - 8 * 86_400_000) / 1000
     utimesSync(join(q.audioDir, 'a_old.ogg'), old, old)
-    expect(q.prune()).toEqual({ records: 1, audio: 1 })
+    expect(q.prune()).toEqual({ records: 1, audio: 1, reports: 0 })
     expect(q.readAll().map(r => r.id)).toEqual(['edge', 'new'])
     expect(existsSync(join(q.audioDir, 'a_new.ogg'))).toBe(true)
   })
-  test('/voice forget removes exactly that user\'s records (by user_id, by utterance id, deliveries) and audio', () => {
+  test('/voice forget removes exactly that user\'s records (by user_id, by utterance id, deliveries) and audio', async () => {
     const d = join(dir, 'qa3'); mkdirSync(d)
     const q = new QaLog({ dir: d, days: 30, audioDays: 7 })
     q.write('utterance', { id: 'a1', user_id: 'A' })
@@ -229,7 +229,7 @@ describe('QA log', () => {
     q.write('outcome', { id: 'b1', outcome: 'not_addressed' })
     q.write('response', { tool: 'voice_speak', in_reply_to: 'v-1', text: 'bot said' })
     q.saveAudio('a1', Buffer.from('a')); q.saveAudio('b1', Buffer.from('b'))
-    expect(q.forget('A')).toEqual({ records: 5, audio: 1 })
+    expect(await q.forget('A')).toEqual({ records: 5, scrubbed: 0, audio: 1, reports: 0 })
     const left = q.readAll()
     expect(left.map(r => `${r.kind}:${r.id ?? r.tool}`)).toEqual(['utterance:b1', 'transcript:b1', 'outcome:b1', 'response:voice_speak'])
     expect(existsSync(join(q.audioDir, 'b1.ogg'))).toBe(true)

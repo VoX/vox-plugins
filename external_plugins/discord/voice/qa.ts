@@ -3,13 +3,17 @@
  * known. A crash keeps everything written up to that point; the report joins records by id afterwards.
  *
  * Lives in a 0700 dir OUTSIDE every git work tree (config.ts ensureQaDir refuses otherwise), file 0600,
- * kept `days` days (audio `audioDays`). `/voice forget` removes one person's records and audio now.
+ * kept `days` days (audio `audioDays`; saved reports `days` too). `/voice forget` removes one person's
+ * records, scrubs their id from everyone else's, deletes their audio and every saved report (reports are
+ * derived and may quote them), and runs without blocking the event loop.
  *
  * Never written: the Gemini key, a keyed URL, an opted-out person's words. An opted-out speaker leaves only
  * an `optout` record (user id, start, length) so a reviewer can see why their speech went unhandled.
  */
 
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'fs'
+import { appendFileSync, chmodSync, closeSync, createReadStream, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from 'fs'
+import { createInterface } from 'readline'
+import { randomBytes } from 'crypto'
 import { join } from 'path'
 
 export type QaKind =
@@ -20,32 +24,62 @@ export type QaRecord = { kind: QaKind; ts: string } & Record<string, unknown>
 
 export const QA_FILE = 'voice-qa.jsonl'
 export const AUDIO_DIR = 'audio'
+export const REPORTS_DIR = 'reports'
+export const SALT_FILE = '.redact-salt'
+
+/** True unless the file exists, is non-empty and does not end in a newline (a torn last write). */
+function endsClean(file: string): boolean {
+  try {
+    const fd = openSync(file, 'r')
+    try {
+      const size = fstatSync(fd).size
+      if (size === 0) return true
+      const b = Buffer.alloc(1)
+      readSync(fd, b, 0, 1, size - 1)
+      return b[0] === 0x0a
+    } finally { closeSync(fd) }
+  } catch { return true }
+}
 
 export class QaLog {
   readonly dir: string
   readonly file: string
   readonly audioDir: string
+  readonly reportsDir: string
   private days: number
   private audioDays: number
   private now: () => number
   private onError: (msg: string) => void
   private broken = false
+  /** While a rewrite (forget/prune) is in progress, appends are held here and replayed after the rename. */
+  private held: string[] | null = null
 
   constructor(opts: { dir: string; days: number; audioDays: number; now?: () => number; onError?: (msg: string) => void }) {
     this.dir = opts.dir
     this.file = join(opts.dir, QA_FILE)
     this.audioDir = join(opts.dir, AUDIO_DIR)
+    this.reportsDir = join(opts.dir, REPORTS_DIR)
     this.days = opts.days
     this.audioDays = opts.audioDays
     this.now = opts.now ?? Date.now
     this.onError = opts.onError ?? (() => {})
   }
 
+  /** The per-dir secret mixed into redaction hashes, so a short utterance cannot be looked up by its hash. */
+  salt(): string {
+    return readOrCreateSalt(this.dir)
+  }
+
   /** Append one record. Never throws: QA must not break voice. A failure is reported once, then retried per write. */
   write(kind: QaKind, fields: Record<string, unknown>): QaRecord {
     const rec = { kind, ts: new Date(this.now()).toISOString(), ...fields } as QaRecord
+    const line = JSON.stringify(rec) + '\n'
+    if (this.held) { this.held.push(line); return rec }
     try {
-      appendFileSync(this.file, JSON.stringify(rec) + '\n', { mode: 0o600 })
+      // After a torn write (disk full, power loss, another writer) the file does not end in a newline; without
+      // this prefix the next record would be glued to the torn one and lost with it. Checked on EVERY write (one
+      // 1-byte read): a tear this instance did not cause would otherwise go unseen.
+      appendFileSync(this.file, (endsClean(this.file) ? '' : '\n') + line, { mode: 0o600 })
       this.broken = false
     } catch (e) {
       if (!this.broken) this.onError(`voice QA write failed: ${(e as Error).message}`)
@@ -79,8 +113,18 @@ export class QaLog {
     renameSync(tmp, this.file)
   }
 
-  /** Drop records older than `days` and audio older than `audioDays`. Returns what was removed. */
-  prune(): { records: number; audio: number } {
+  private pruneDir(dir: string, cutoff: number): number {
+    let n = 0
+    if (!existsSync(dir)) return 0
+    for (const f of readdirSync(dir)) {
+      const p = join(dir, f)
+      try { if (statSync(p).mtimeMs < cutoff) { unlinkSync(p); n++ } } catch { /* raced */ }
+    }
+    return n
+  }
+
+  /** Drop records and saved reports older than `days`, audio older than `audioDays`. */
+  prune(): { records: number; audio: number; reports: number } {
     const now = this.now()
     const cutoff = now - this.days * 86_400_000
     let removed = 0
@@ -90,42 +134,89 @@ export class QaLog {
       removed = all.length - keep.length
       if (removed > 0) this.rewrite(keep)
     }
-    let audio = 0
-    const aCut = now - this.audioDays * 86_400_000
-    if (existsSync(this.audioDir)) {
-      for (const f of readdirSync(this.audioDir)) {
-        const p = join(this.audioDir, f)
-        try {
-          if (statSync(p).mtimeMs < aCut) { unlinkSync(p); audio++ }
-        } catch { /* raced with another prune */ }
-      }
-    }
-    return { records: removed, audio }
+    const audio = this.pruneDir(this.audioDir, now - this.audioDays * 86_400_000)
+    const reports = this.pruneDir(this.reportsDir, cutoff)
+    return { records: removed, audio, reports }
   }
 
   /**
    * Delete one person's records now: everything carrying their user_id, every record about one of their
-   * utterances (transcript/outcome by id), deliveries built from their utterances, and their audio files.
-   * The bot's own `response`/`playback` records stay: they are the bot's words, not theirs.
+   * utterances (by id), deliveries built from their utterances; scrub their id out of the records that stay
+   * (presence lists, notice text, interrupted_by, to_user_id); delete their audio and EVERY saved report.
+   * Streams the file and yields to the event loop; records written meanwhile are kept.
    */
-  forget(userId: string): { records: number; audio: number } {
-    const all = this.readAll()
+  async forget(userId: string): Promise<{ records: number; scrubbed: number; audio: number; reports: number }> {
+    if (!existsSync(this.file)) return { records: 0, scrubbed: 0, audio: 0, reports: this.deleteReports() }
+    // Pass 1: their utterance ids.
     const ids = new Set<string>()
-    for (const r of all) if (r.user_id === userId && typeof r.id === 'string') ids.add(r.id)
+    await eachRecord(this.file, r => { if (r.user_id === userId && typeof r.id === 'string') ids.add(r.id) })
     const mine = (r: QaRecord) =>
       r.user_id === userId ||
       (typeof r.id === 'string' && ids.has(r.id)) ||
       (r.kind === 'delivery' && Array.isArray(r.utterance_ids) && (r.utterance_ids as unknown[]).some(u => typeof u === 'string' && ids.has(u)))
-    const keep = all.filter(r => !mine(r))
-    const removed = all.length - keep.length
-    if (removed > 0) this.rewrite(keep)
+    // Pass 2: rewrite, holding concurrent appends until the rename.
+    this.held = []
+    const tmp = this.file + '.tmp'
+    let removed = 0, scrubbed = 0
+    const out: string[] = []
+    try {
+      await eachRecord(this.file, r => {
+        if (mine(r)) { removed++; return }
+        const s = scrubUser(r, userId)
+        if (s !== r) scrubbed++
+        out.push(JSON.stringify(s))
+      })
+      writeFileSync(tmp, out.join('\n') + (out.length ? '\n' : ''), { mode: 0o600 })
+      chmodSync(tmp, 0o600)
+      renameSync(tmp, this.file)
+    } finally {
+      const held = this.held ?? []
+      this.held = null
+      for (const line of held) { try { appendFileSync(this.file, line, { mode: 0o600 }) } catch (e) { this.onError(`voice QA write failed: ${(e as Error).message}`) } }
+    }
     let audio = 0
     for (const id of ids) {
-      const p = join(this.audioDir, `${id}.ogg`)
-      try { unlinkSync(p); audio++ } catch { /* no audio kept for this one */ }
+      try { unlinkSync(join(this.audioDir, `${id}.ogg`)); audio++ } catch { /* no audio kept for this one */ }
     }
-    return { records: removed, audio }
+    return { records: removed, scrubbed, audio, reports: this.deleteReports() }
   }
+
+  private deleteReports(): number {
+    let n = 0
+    if (!existsSync(this.reportsDir)) return 0
+    for (const f of readdirSync(this.reportsDir)) { try { unlinkSync(join(this.reportsDir, f)); n++ } catch { /* raced */ } }
+    return n
+  }
+}
+
+/** Remove a user id from a record that stays (someone else's): lists, mentions, interrupted_by, to_user_id. */
+export function scrubUser(r: QaRecord, userId: string): QaRecord {
+  let changed = false
+  const out: Record<string, unknown> = { ...r }
+  for (const [k, v] of Object.entries(r)) {
+    if (Array.isArray(v) && v.includes(userId)) { out[k] = v.map(x => (x === userId ? '[forgotten]' : x)); changed = true }
+    else if (typeof v === 'string' && v.includes(userId)) { out[k] = v.split(`<@${userId}>`).join('[forgotten]').split(userId).join('[forgotten]'); changed = true }
+  }
+  return changed ? (out as QaRecord) : r
+}
+
+async function eachRecord(file: string, fn: (r: QaRecord) => void): Promise<void> {
+  const rl = createInterface({ input: createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity })
+  for await (const line of rl) {
+    if (!line.trim()) continue
+    try {
+      const r = JSON.parse(line)
+      if (r && typeof r === 'object' && typeof r.kind === 'string' && typeof r.ts === 'string') fn(r as QaRecord)
+    } catch { /* torn line */ }
+  }
+}
+
+export function readOrCreateSalt(dir: string): string {
+  const p = join(dir, SALT_FILE)
+  try { const s = readFileSync(p, 'utf8').trim(); if (/^[0-9a-f]{32}$/.test(s)) return s } catch { /* create */ }
+  const s = randomBytes(16).toString('hex')
+  try { writeFileSync(p, s + '\n', { mode: 0o600 }) } catch { /* unwritable: an in-memory salt still prevents lookup */ }
+  return s
 }
 
 export function readQaRecords(file: string): QaRecord[] {

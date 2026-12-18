@@ -16,10 +16,15 @@ import { VoiceSession, type SessionCtx, type SttJob } from './session'
 import { VOICE_TOOL_DEFS, VOICE_TOOL_NAMES } from './tools'
 import { TurnObserver } from './turns'
 import { buildDigest } from './report'
+import { downloadPlayUrl } from './media'
 import type { FetchLike } from './gemini'
 import type { DiscordSide, VoiceLib } from './types'
 
 export const STT_CONCURRENCY = 3
+/** One speaker may use at most this share of the daily transcription cap (one open mic cannot use it all). */
+export const USER_CAP_SHARE = 0.4
+/** Inbound text messages are remembered this long, so the request that led to a join is in the QA log. */
+export const INBOUND_MEMORY_MS = 120_000
 export const REJOIN_MAX_AGE_MS = 10 * 60_000
 export const REJOIN_COOLDOWN_MS = 30 * 60_000
 
@@ -42,8 +47,11 @@ export type RuntimeDeps = {
   lib: VoiceLib
   discord: DiscordSide
   fetch: FetchLike
-  stateDir: string
+  /** Where voice.json (the rejoin marker) lives. Defaults to the QA dir: outside every git work tree. */
+  stateDir?: string
   presenceFile: string | null
+  /** voice_play URL download (tests inject one; the default fetches with the connect-time address check). */
+  downloadUrl?: (url: string) => Promise<Buffer>
   pluginVersion: string
   now?: () => number
   log(msg: string): void
@@ -56,7 +64,7 @@ export type RuntimeDeps = {
   }
 }
 
-type Usage = { day: string; ms: number; digest_started?: string; last_digest?: string }
+type Usage = { day: string; ms: number; by_user?: Record<string, number>; digest_started?: string; last_digest?: string }
 
 const unrefTimer = <T>(t: T): T => { (t as { unref?: () => void })?.unref?.(); return t }
 const realTimers = {
@@ -87,6 +95,7 @@ export class VoiceRuntime {
   private optoutFile: string
   private usageFile: string
   private repeats: unknown[] = []
+  private recentInbound: Array<{ at: number; chat_id: string }> = []
 
   constructor(deps: RuntimeDeps) {
     this.deps = deps
@@ -95,7 +104,8 @@ export class VoiceRuntime {
     this.timers = deps.timers ?? realTimers
     const dir = ensureQaDir(deps.config.qaDir)
     this.qa = new QaLog({ dir, days: deps.config.qaDays, audioDays: deps.config.qaAudioDays, now: this.now, onError: deps.log })
-    this.stateFile = join(deps.stateDir, 'voice.json')
+    // NOT the bot's channel state dir: for tinyclaw that is inside a git work tree (plan §1).
+    this.stateFile = join(deps.stateDir ?? dir, 'voice.json')
     this.optoutFile = join(dir, 'optouts.json')
     this.usageFile = join(dir, 'usage.json')
     try { for (const u of JSON.parse(readFileSync(this.optoutFile, 'utf8')) as string[]) if (typeof u === 'string') this.optouts.add(u) } catch { /* none yet */ }
@@ -108,7 +118,17 @@ export class VoiceRuntime {
   get toolDefs() { return VOICE_TOOL_DEFS }
   handles(name: string): boolean { return VOICE_TOOL_NAMES.has(name) }
 
+  /** Every voice tool call; a refused or failed one leaves an `error` record (the QA trail of a non-answer). */
   async callTool(name: string, args: Record<string, unknown>): Promise<string> {
+    try {
+      return await this.callToolInner(name, args)
+    } catch (e) {
+      this.qa.write('error', { component: 'tool', tool: name, in_reply_to: typeof args.in_reply_to === 'string' ? args.in_reply_to : null, code: String((e as Error)?.message ?? e).slice(0, 300) })
+      throw e
+    }
+  }
+
+  private async callToolInner(name: string, args: Record<string, unknown>): Promise<string> {
     switch (name) {
       case 'voice_join': return this.join(String(args.channel_id ?? ''), 'join')
       case 'voice_leave': {
@@ -126,7 +146,7 @@ export class VoiceRuntime {
       }
       case 'voice_play': {
         const s = this.pick(args.guild_id as string | undefined, args.in_reply_to as string | undefined)
-        return s.play({ path: str(args.path), url: str(args.url), volume: args.volume as number | undefined, interrupt: args.interrupt === true, inReplyTo: str(args.in_reply_to) })
+        return s.play({ path: str(args.path), url: str(args.url), volume: args.volume as number | undefined, interrupt: args.interrupt === true, inReplyTo: str(args.in_reply_to), toUserId: str(args.to_user_id) })
       }
       case 'voice_stop': {
         const s = this.pick(args.guild_id as string | undefined, undefined)
@@ -136,7 +156,11 @@ export class VoiceRuntime {
     }
   }
 
-  /** The session a call is about: by guild_id, by the channel of an in_reply_to id, or the only one. */
+  /**
+   * The session a call is about: by guild_id, else by the channel of an in_reply_to id, else the only one.
+   * An in_reply_to whose channel is not a current session is REFUSED, never sent to "the only other session":
+   * that would speak an answer in a different server.
+   */
   private pick(guildId?: string, inReplyTo?: string): VoiceSession {
     if (guildId) {
       const s = this.sessions.get(guildId)
@@ -145,8 +169,10 @@ export class VoiceRuntime {
     }
     if (inReplyTo) {
       const ch = voiceIdChannel(inReplyTo)
-      const s = [...this.sessions.values()].find(x => x.channelId === ch)
+      if (!ch) throw new Error(`in_reply_to must be a v-… voice message id, got ${JSON.stringify(inReplyTo)}`)
+      const s = [...this.sessions.values()].find(x => x.channelId === ch && !x.left)
       if (s) return s
+      throw new Error(`that message came from <#${ch}>, and I am not in that voice channel now — not speaking it anywhere else`)
     }
     const all = [...this.sessions.values()]
     if (all.length === 1) return all[0]!
@@ -177,8 +203,13 @@ export class VoiceRuntime {
     const listen = wantsListen && this.keyConfigured()
     const s = new VoiceSession(this.ctx(), { guildId: info.guildId, channelId, name: info.name }, policy)
     this.sessions.set(info.guildId, s)
+    // The text that asked for this join (it arrived before any session existed) goes into the log now, so
+    // the first answer is not flagged "unprompted".
+    const cutoff = this.now() - INBOUND_MEMORY_MS
+    for (const i of this.recentInbound) if (i.at >= cutoff) this.qa.write('inbound', { chat_id: i.chat_id, at: new Date(i.at).toISOString() })
+    this.recentInbound = []
     const out = await s.start(info.adapterCreator, { listen, reason })
-    if (this.sessions.size === 1) this.turns?.start(r => this.qa.write('turn', r), this.timers)
+    this.turns?.start(r => this.qa.write('turn', r), this.timers)   // idempotent
     return wantsListen && !listen ? `${out}\n(not listening: no Gemini key file — set DISCORD_VOICE_KEY_FILE)` : out
   }
 
@@ -194,7 +225,10 @@ export class VoiceRuntime {
       ...this.timers,
       optedOut: u => this.optouts.has(u),
       capReached: () => this.capReached(),
-      addUsage: ms => this.addUsage(ms),
+      userCapReached: u => this.userCapReached(u),
+      addUsage: (u, ms) => this.addUsage(u, ms),
+      keyConfigured: () => this.keyConfigured(),
+      downloadUrl: this.deps.downloadUrl ?? (url => downloadPlayUrl(url)),
       enqueueStt: job => { this.sttQueue.push(job); this.drainStt() },
       uttId: () => `u_${this.ids.boot}_${++this.uttSeq}`,
       respId: () => `r_${this.ids.boot}_${++this.respSeq}`,
@@ -212,6 +246,7 @@ export class VoiceRuntime {
     while (this.sttRunning < STT_CONCURRENCY && this.sttQueue.length > 0) {
       const job = this.sttQueue.shift()!
       this.sttRunning++
+      // A job of a session that has since left never calls STT (its run() records dropped:left).
       void job.run().catch(e => this.deps.log(`voice stt job: ${e}`)).finally(() => { this.sttRunning--; this.drainStt() })
     }
   }
@@ -237,13 +272,21 @@ export class VoiceRuntime {
   }
 
   capReached(): boolean {
-    if (this.usage.day !== this.today()) { this.usage = { ...this.usage, day: this.today(), ms: 0 }; this.writeJson(this.usageFile, this.usage) }
+    if (this.usage.day !== this.today()) { this.usage = { ...this.usage, day: this.today(), ms: 0, by_user: {} }; this.writeJson(this.usageFile, this.usage) }
     return this.usage.ms >= this.config.dailyMinutes * 60_000
   }
 
-  private addUsage(ms: number): void {
+  /** One speaker's share of the cap is spent: their speech is not transcribed for the rest of the day. */
+  userCapReached(userId: string): boolean {
+    this.capReached()
+    return (this.usage.by_user?.[userId] ?? 0) >= this.config.dailyMinutes * 60_000 * USER_CAP_SHARE
+  }
+
+  private addUsage(userId: string, ms: number): void {
     this.capReached()
     this.usage.ms += ms
+    this.usage.by_user ??= {}
+    this.usage.by_user[userId] = (this.usage.by_user[userId] ?? 0) + ms
     this.writeJson(this.usageFile, this.usage)
   }
 
@@ -261,7 +304,7 @@ export class VoiceRuntime {
     this.writeJson(this.optoutFile, [...this.optouts])
     for (const s of this.sessions.values()) s.dropUser(userId)
     const keep: SttJob[] = []
-    for (const j of this.sttQueue) { if (j.userId === userId) j.drop(); else keep.push(j) }
+    for (const j of this.sttQueue) { if (j.userId === userId) j.drop('dropped:optout_midway'); else keep.push(j) }
     this.sttQueue = keep
     return !had
   }
@@ -275,7 +318,7 @@ export class VoiceRuntime {
   isOptedOut(userId: string): boolean { return this.optouts.has(userId) }
 
   /** The /voice slash command. Anyone may run it; it only ever acts on the caller. */
-  slash(userId: string, action: string, guildId: string | null): string {
+  async slash(userId: string, action: string, guildId: string | null): Promise<string> {
     switch (action) {
       case 'optout': {
         const changed = this.optout(userId)
@@ -286,8 +329,9 @@ export class VoiceRuntime {
       case 'optin':
         return this.optin(userId) ? 'opted back in: speech in a voice channel I am in is transcribed again, after the notice.' : "you weren't opted out."
       case 'forget': {
-        const r = this.qa.forget(userId)
-        return `deleted ${r.records} QA record${r.records === 1 ? '' : 's'} and ${r.audio} audio file${r.audio === 1 ? '' : 's'} about you. ` +
+        const r = await this.qa.forget(userId)
+        return `deleted ${r.records} QA record${r.records === 1 ? '' : 's'} and ${r.audio} audio file${r.audio === 1 ? '' : 's'} about you, ` +
+          `removed your id from ${r.scrubbed} other record${r.scrubbed === 1 ? '' : 's'}, and deleted ${r.reports} saved QA report${r.reports === 1 ? '' : 's'}. ` +
           "Anything you said TO the bot that was delivered to it is also in its Claude session history and that history's backups, which /voice forget cannot reach."
       }
       case 'status': {
@@ -327,11 +371,15 @@ export class VoiceRuntime {
   voiceEvent(channelId: string, kind: string, text: string): void {
     const meta = { chat_id: channelId, message_id: this.ids.next(channelId), user: 'voice', user_id: '', ts: new Date(this.now()).toISOString(), voice: '1', voice_event: kind }
     this.qa.write('session', { channel: channelId, reason: `event:${kind}`, text })
-    void this.deps.discord.notify(`[voice event: ${kind}] ${text}`, meta)
+    void this.deps.discord.notify(`[voice event: ${kind}] ${text}`, meta).catch(e => this.deps.log(`voice event notify: ${e}`))
   }
 
   private onEnded(s: VoiceSession, reason: string): void {
     if (this.sessions.get(s.guildId) === s) this.sessions.delete(s.guildId)
+    // Its queued speech never reaches STT.
+    const keep: SttJob[] = []
+    for (const j of this.sttQueue) { if (j.session === s) j.drop('dropped:left'); else keep.push(j) }
+    this.sttQueue = keep
     if (this.sessions.size === 0) this.turns?.stop(this.timers)
     this.persist()
     const quiet = reason === 'voice_leave' || reason.endsWith(':silent') || reason === 'join_failed' || reason === 'shutdown'
@@ -340,6 +388,7 @@ export class VoiceRuntime {
         alone: 'nobody else was in the channel for 2 minutes', idle: 'nothing was said or played for 30 minutes',
         access_revoked: 'voice access for the channel was removed', connection_lost: 'the voice connection dropped and did not recover',
         connection_destroyed: 'the voice connection was destroyed',
+        moved: 'someone moved me to another voice channel; I left rather than listen there without posting a notice',
       }
       this.voiceEvent(s.channelId, 'left', `left <#${s.channelId}>: ${why[reason] ?? reason}`)
     } else if (reason === 'join_failed') {
@@ -360,16 +409,22 @@ export class VoiceRuntime {
     const connections: Record<string, RejoinEntry> = {}
     const now = this.now()
     for (const s of this.sessions.values()) if (!s.left && s.conn) connections[s.guildId] = { channel_id: s.channelId, joined_at: s.joinedAt, alive_at: now }
-    try { mkdirSync(this.deps.stateDir, { recursive: true, mode: 0o700 }) } catch {}
+    try { mkdirSync(this.deps.stateDir ?? this.qa.dir, { recursive: true, mode: 0o700 }) } catch {}
     this.writeJson(this.stateFile, { connections, rejoin_attempted_at: prev.rejoin_attempted_at ?? null })
   }
 
   /** Called once the gateway is ready: retention, the digest, and the restart rejoin rule. */
   async onReady(): Promise<void> {
-    const pr = this.qa.prune()
-    if (pr.records || pr.audio) this.deps.log(`voice QA prune: ${pr.records} records, ${pr.audio} audio files`)
-    this.repeats.push(this.timers.setRepeat(() => { this.qa.prune() }, 24 * 3_600_000))
-    if (this.config.digest) this.repeats.push(this.timers.setRepeat(() => { void this.maybeDigest() }, 15 * 60_000))
+    // A failing prune (unwritable dir) is logged and retried daily; it must not stop the rejoin rule below.
+    const prune = () => {
+      try {
+        const pr = this.qa.prune()
+        if (pr.records || pr.audio || pr.reports) this.deps.log(`voice QA prune: ${pr.records} records, ${pr.audio} audio files, ${pr.reports} reports`)
+      } catch (e) { this.deps.log(`voice QA prune failed: ${(e as Error).message}`) }
+    }
+    prune()
+    this.repeats.push(this.timers.setRepeat(prune, 24 * 3_600_000))
+    if (this.config.digest) this.repeats.push(this.timers.setRepeat(() => { void this.maybeDigest().catch(e => this.deps.log(`voice digest: ${e}`)) }, 15 * 60_000))
     const st = this.readState()
     const entries = Object.entries(st.connections ?? {})
     if (entries.length === 0) return
@@ -413,17 +468,29 @@ export class VoiceRuntime {
     return [...this.sessions.values()].some(s => s.channelId === chatId && !s.left)
   }
 
-  /** Any delivered inbound text message: time and channel only (for the "unprompted" flag). */
+  /**
+   * Any delivered inbound text message: time and channel only (for the "unprompted" flag). With no session it
+   * is only remembered for 120 s, so the message that asks for a join can be logged when the join happens.
+   */
   noteInbound(chatId: string): void {
-    if (this.sessions.size === 0) return
+    if (this.sessions.size === 0) {
+      const now = this.now()
+      this.recentInbound = this.recentInbound.filter(i => now - i.at < INBOUND_MEMORY_MS)
+      this.recentInbound.push({ at: now, chat_id: chatId })
+      if (this.recentInbound.length > 50) this.recentInbound.shift()
+      return
+    }
     this.qa.write('inbound', { chat_id: chatId })
   }
 
-  /** A `reply` (or other send) that answers a voice utterance or goes into an active voice channel. */
-  noteReply(r: { tool: string; chatId: string; text: string; voiceReplyTo: string | null }): void {
+  /**
+   * A `reply` (or other send) that answers a voice utterance or goes into an active voice channel. A reply
+   * that quotes a REAL text message (realReplyTo) answers that message: it is never inferred to answer speech.
+   */
+  noteReply(r: { tool: string; chatId: string; text: string; voiceReplyTo: string | null; realReplyTo?: string | null }): void {
     let s = r.voiceReplyTo ? [...this.sessions.values()].find(x => x.channelId === voiceIdChannel(r.voiceReplyTo!)) : undefined
     s ??= [...this.sessions.values()].find(x => x.channelId === r.chatId)
-    if (s) { s.noteResponse({ tool: r.tool, text: r.text, inReplyTo: r.voiceReplyTo, channel: r.chatId }); return }
+    if (s) { s.noteResponse({ tool: r.tool, text: r.text, inReplyTo: r.voiceReplyTo, realReplyTo: r.realReplyTo ?? null, channel: r.chatId }); return }
     if (r.voiceReplyTo) {
       // The session is gone (left, restarted) but the link is still worth recording.
       this.qa.write('response', { response_id: `r_${this.ids.boot}_${++this.respSeq}`, tool: r.tool, text: r.text, in_reply_to: r.voiceReplyTo, linked: 'explicit', channel: r.chatId, ms_from_utterance_end: null })
@@ -432,6 +499,14 @@ export class VoiceRuntime {
 
   async onVoiceStateUpdate(userId: string, fromChannel: string | null, toChannel: string | null): Promise<void> {
     if (fromChannel === toChannel) return
+    // The BOT was moved out of a session's channel (a moderator drag): the library follows it, but the
+    // notice was posted in the old channel. Leave and say why, rather than listen where nobody was told.
+    if (userId === this.deps.discord.botUserId()) {
+      for (const s of [...this.sessions.values()]) {
+        if (s.channelId === fromChannel && toChannel !== null && !s.left) await s.leave('moved')
+      }
+      return
+    }
     for (const s of this.sessions.values()) if (s.channelId === toChannel) await s.onUserJoined(userId)
   }
 

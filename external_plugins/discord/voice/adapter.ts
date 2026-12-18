@@ -56,6 +56,7 @@ export async function loadVoiceLib(): Promise<VoiceLib> {
     onSpeakingEnd: cb => { c.receiver.speaking.on('end', cb) },
     subscribe: (userId, silenceMs) => c.receiver.subscribe(userId, { end: { behavior: V.EndBehaviorType.AfterSilence, duration: silenceMs } }),
     receiveReady: () => receiveReady(c),
+    channelId: () => c.joinConfig.channelId,
     attachPlayer: p => { c.subscribe((p as WithRaw<VPlayer, DV.AudioPlayer>)[RAW]) },
     destroy: () => { if (c.state.status !== V.VoiceConnectionStatus.Destroyed) c.destroy() },
   })

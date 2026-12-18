@@ -1546,7 +1546,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
           throw new Error(`reply failed after ${sentIds.length} of ${chunks.length} chunk(s) sent: ${msg}`)
         }
 
-        voice?.noteReply({ tool: 'reply', chatId: chat_id, text, voiceReplyTo })
+        voice?.noteReply({ tool: 'reply', chatId: chat_id, text, voiceReplyTo, realReplyTo: reply_to ?? null })
         return { content: [{ type: 'text', text: formatSendResult(sentIds) }] }
       }
       case 'send_embed': {
@@ -1565,7 +1565,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         noteSent(sent.id)
         const embedLabel = `(embed: ${(args.title as string) || (args.description as string) || 'untitled'})`
         logOutbound(chat_id, sent.id, sent.createdAt.toISOString(), text ? `${text} ${embedLabel}` : embedLabel)
-        voice?.noteReply({ tool: 'send_embed', chatId: chat_id, text: text ? `${text} ${embedLabel}` : embedLabel, voiceReplyTo })
+        voice?.noteReply({ tool: 'send_embed', chatId: chat_id, text: text ? `${text} ${embedLabel}` : embedLabel, voiceReplyTo, realReplyTo: reply_to ?? null })
         return { content: [{ type: 'text', text: `sent embed (id: ${sent.id})` }] }
       }
       case 'edit_embed': {
@@ -1977,7 +1977,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         const sentMsg = await res.json() as { id: string }
         noteSent(sentMsg.id)
         logOutbound(chatId, sentMsg.id, new Date().toISOString(), '(voice message)')
-        voice?.noteReply({ tool: 'send_voice_message', chatId, text: '(voice message)', voiceReplyTo })
+        voice?.noteReply({ tool: 'send_voice_message', chatId, text: '(voice message)', voiceReplyTo, realReplyTo: replyTo ?? null })
         return { content: [{ type: 'text', text: `voice message sent (id: ${sentMsg.id})` }] }
       }
       case 'pin_message': {
@@ -3248,10 +3248,16 @@ client.on('interactionCreate', async (interaction: Interaction) => {
     // /voice — anyone, about themselves only: opt out / in of transcription, forget their QA records, status.
     // Registered only with DISCORD_VOICE=1. Not routed through gate(): opting out must work for everyone.
     if (cmd === 'voice') {
-      const content = voice
-        ? voice.slash(interaction.user.id, interaction.options.getString('action') ?? '', interaction.guildId)
-        : 'voice is not running on this bot.'
-      await interaction.reply({ content: safeSlice(content, 1900), flags: MessageFlags.Ephemeral }).catch(() => {})
+      if (!voice) {
+        await interaction.reply({ content: 'voice is not running on this bot.', flags: MessageFlags.Ephemeral }).catch(() => {})
+        return
+      }
+      // forget rewrites the QA log: defer so a large log cannot outlast Discord's 3 s reply window.
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral }).catch(() => {})
+      let content: string
+      try { content = await voice.slash(interaction.user.id, interaction.options.getString('action') ?? '', interaction.guildId) }
+      catch (e) { content = `voice ${interaction.options.getString('action') ?? ''} failed: ${safeSlice(String(e), 200)}` }
+      await interaction.editReply({ content: safeSlice(content, 1900) }).catch(() => {})
       return
     }
 

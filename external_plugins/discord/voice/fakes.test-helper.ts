@@ -73,7 +73,10 @@ export class FakeConn implements VConn {
   private statusCbs: Array<(to: ConnStatus, from: ConnStatus) => void> = []
   private startCbs: Array<(u: string) => void> = []
   private endCbs: Array<(u: string) => void> = []
+  /** What the library thinks the channel is; a test sets it to simulate a moderator move. */
+  ch: string | null = null
   status() { return this.st }
+  channelId() { return this.ch }
   onStatus(cb: (to: ConnStatus, from: ConnStatus) => void) { this.statusCbs.push(cb) }
   onError() {}
   onSpeakingStart(cb: (u: string) => void) { this.startCbs.push(cb) }
@@ -233,6 +236,7 @@ export type Harness = {
   config: VoiceConfig
   dir: string
   logs: string[]
+  dl: { fn: (url: string) => Promise<Buffer> }
   qa(): QaRecord[]
   kinds(kind: string): QaRecord[]
 }
@@ -253,18 +257,21 @@ export function makeHarness(env: Record<string, string> = {}): Harness {
   const gem = geminiMock()
   const clock = new FakeClock()
   const logs: string[] = []
+  // voice_play URL downloads: tests set dl.fn; nothing ever reaches the network.
+  const dl = { fn: async (_url: string): Promise<Buffer> => { throw new Error('no downloads in tests') } }
   let rt: VoiceRuntime
   try {
     rt = new VoiceRuntime({
       config, lib, discord, fetch: gem.fetch, stateDir: join(dir, 'state'), presenceFile: null, pluginVersion: 'test',
       now: clock.now, log: m => logs.push(m), timers: clock,
+      downloadUrl: url => dl.fn(url),
     })
   } catch (e) {
     rmSync(dir, { recursive: true, force: true })   // a refused QA dir must not leak the temp dir
     throw e
   }
   return {
-    rt, lib, discord, gem, clock, config, dir, logs,
+    rt, lib, discord, gem, clock, config, dir, logs, dl,
     qa: () => rt.qa.readAll(),
     kinds: (k: string) => rt.qa.readAll().filter(r => r.kind === k),
   }

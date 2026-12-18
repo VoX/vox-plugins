@@ -32,6 +32,8 @@ export interface VConn {
   subscribe(userId: string, silenceMs: number): VReceiveStream
   /** True when received packets are decrypted end to end (transport ready AND the DAVE session ready). */
   receiveReady(): boolean
+  /** The channel the library believes it is in: it rewrites this when the bot is MOVED (joinConfig.channelId). */
+  channelId(): string | null
   attachPlayer(p: VPlayer): void
   destroy(): void
 }

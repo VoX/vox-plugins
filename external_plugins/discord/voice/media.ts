@@ -212,3 +212,35 @@ export function fetchPlayUrl(raw: string, opts: {
   try { first = checkPlayUrl(raw) } catch (e) { return Promise.reject(e) }
   return hop(first, MAX_REDIRECTS)
 }
+
+/** Overall limit on fetching one voice_play URL (connect + headers + the whole body). */
+export const PLAY_DOWNLOAD_DEADLINE_MS = 60_000
+
+/**
+ * Download a voice_play URL IN FULL (≤ 25 MB) before it plays, with an overall deadline. Done when the item's
+ * turn in the queue comes: no socket is ever held open while other audio plays, so nothing in the queue can
+ * die on an idle timeout and wedge the player. Every hop still goes through the connect-time address check.
+ */
+export async function downloadPlayUrl(raw: string, opts: Parameters<typeof fetchPlayUrl>[1] & { deadlineMs?: number } = {}): Promise<Buffer> {
+  const deadline = opts.deadlineMs ?? PLAY_DOWNLOAD_DEADLINE_MS
+  let timer: ReturnType<typeof setTimeout> | null = null
+  let stream: Readable | null = null
+  const work = (async () => {
+    const r = await fetchPlayUrl(raw, opts)
+    stream = r.stream
+    const parts: Buffer[] = []
+    for await (const c of r.stream) parts.push(c as Buffer)
+    return Buffer.concat(parts)
+  })()
+  const timeout = new Promise<never>((_, rej) => { timer = setTimeout(() => rej(new Error(`download did not finish within ${deadline / 1000} s`)), deadline) })
+  try {
+    return await Promise.race([work, timeout])
+  } catch (e) {
+    try { (stream as Readable | null)?.destroy() } catch {}
+    work.catch(() => {})
+    throw e
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+

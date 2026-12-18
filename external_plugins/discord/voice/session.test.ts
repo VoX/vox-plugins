@@ -207,7 +207,7 @@ describe('listening', () => {
     expect(x.gem.sttCalls).toBe(0)
   })
 
-  test('the STT name hint lists EVERY configured voice.names entry AND the bot\'s real names; so does the matcher', async () => {
+  test('the STT name hint lists EVERY configured voice.names entry AND the bot\'s username/display name (not its nickname); so does the matcher', async () => {
     const x = h()
     x.discord.names = { username: 'testclaw', displayName: 'Test Claw', guildName: 'clawsy' }
     x.discord.access.groups[VC].voice = { enabled: true, names: ['tinyclaw', 'tiny claw', 'the dragon'] }
@@ -215,7 +215,9 @@ describe('listening', () => {
     await say(x, A, 50, 'testclaw what time is it')
     await x.clock.advance(2000)
     const prompt: string = x.gem.sttPrompts[0]!
-    for (const n of ['tinyclaw', 'tiny claw', 'the dragon', 'testclaw', 'test claw', 'clawsy']) expect(prompt).toContain(`"${n}"`)
+    for (const n of ['tinyclaw', 'tiny claw', 'the dragon', 'testclaw', 'test claw']) expect(prompt).toContain(`"${n}"`)
+    // The SERVER NICKNAME is not a name: anyone who can rename the bot could otherwise make chatter "addressed".
+    expect(prompt).not.toContain('clawsy')
     // The bot's own username addresses it even though voice.names did not list it.
     expect(x.kinds('outcome')[0]!.outcome).toBe('delivered')
   })
@@ -323,7 +325,7 @@ describe('listening', () => {
 describe('opt-out', () => {
   test('an opted-out speaker is never subscribed and never sent to STT: only an optout record (no words)', async () => {
     const x = await joined()
-    x.rt.slash(A, 'optout', GUILD)
+    await x.rt.slash(A, 'optout', GUILD)
     x.lib.conn.talk(A, 40)
     x.lib.conn.silence(A)
     await x.clock.advance(1000)
@@ -375,14 +377,14 @@ describe('opt-out', () => {
     await x.clock.advance(3000)
     const before = x.qa().length
     const aRecords = x.qa().filter(r => r.user_id === A || x.kinds('utterance').some(u => u.user_id === A && u.id === r.id) || (r.kind === 'delivery'))
-    const msg = x.rt.slash(A, 'forget', GUILD)
+    const msg = await x.rt.slash(A, 'forget', GUILD)
     expect(msg).toContain(`deleted ${aRecords.length} QA records`)
     expect(msg).toContain('Claude session history')
     expect(x.qa().length).toBe(before - aRecords.length)
     expect(x.qa().some(r => r.user_id === B)).toBe(true)
-    expect(x.rt.slash(A, 'optin', GUILD)).toContain("weren't opted out")
-    x.rt.slash(B, 'optout', GUILD)
-    expect(x.rt.slash(B, 'status', GUILD)).toContain('OPTED OUT')
+    expect(await x.rt.slash(A, 'optin', GUILD)).toContain("weren't opted out")
+    await x.rt.slash(B, 'optout', GUILD)
+    expect(await x.rt.slash(B, 'status', GUILD)).toContain('OPTED OUT')
     expect(JSON.parse(readFileSync(join(x.config.qaDir, 'optouts.json'), 'utf8'))).toEqual([B])
   })
 })

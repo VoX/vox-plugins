@@ -3,7 +3,7 @@ import { DeliveryPlanner, MERGE_GAP_MS, type Fragment, type DeliveryGroup } from
 import type { DunkLike } from './access'
 
 // A fake clock with manual timers: advance() fires everything due, in order.
-function harness(opts: { busy?: (u: string, since: number) => boolean; dunk?: DunkLike; followup?: { userId: string; until: number } | null; deliverOk?: boolean } = {}) {
+function harness(opts: { busy?: (u: string, from: number, to: number) => boolean; dunk?: DunkLike; followup?: { userId: string; until: number } | null; deliverOk?: boolean } = {}) {
   let now = 1_000_000
   let timers: Array<{ at: number; fn: () => void; id: number }> = []
   let tid = 0
@@ -14,7 +14,7 @@ function harness(opts: { busy?: (u: string, since: number) => boolean; dunk?: Du
     now: () => now,
     setTimer: (fn, ms) => { const id = ++tid; timers.push({ at: now + ms, fn, id }); return id },
     clearTimer: t => { timers = timers.filter(x => x.id !== t) },
-    speakerBusy: (u, since) => state.busy(u, since),
+    speakerBusy: (u, from, to) => state.busy(u, from, to),
     dunk: () => state.dunk,
     followup: () => state.followup,
     deliver: async g => { deliveries.push(g); return opts.deliverOk ?? true },
@@ -151,5 +151,47 @@ describe('delivery planner', () => {
     h.p.add(h.frag('u2', 'A', 200, 400, 'hello', false))
     await h.advance(3000)
     expect(h.outcomes).toEqual([['u1', 'deliver_failed'], ['u2', 'merged_into:u1']])
+  })
+})
+
+describe('planner: opt-out, leave, out-of-order STT', () => {
+  test('dropUser discards held fragments with the given outcome; nothing of theirs is delivered afterwards', async () => {
+    const h = harness()
+    h.p.add(h.frag('u1', 'A', -500, 0, 'tinyclaw my password is hunter2', true))
+    h.p.add(h.frag('b1', 'B', -500, 0, 'tinyclaw hi', true))
+    expect(h.p.dropUser('A', 'dropped:optout_midway')).toBe(1)
+    await h.advance(5000)
+    expect(h.deliveries.map(d => d.userId)).toEqual(['B'])
+    expect(h.outcomes).toContainEqual(['u1', 'dropped:optout_midway'])
+  })
+  test('dropAll (leave) never flushes to Claude', async () => {
+    const h = harness()
+    h.p.add(h.frag('u1', 'A', -500, 0, 'tinyclaw one', true))
+    h.p.dropAll('dropped:left')
+    await h.advance(5000)
+    expect(h.deliveries).toEqual([])
+    expect(h.outcomes).toEqual([['u1', 'dropped:left']])
+  })
+  test('an OLDER fragment whose STT finished late merges BEFORE the newer one', async () => {
+    const h = harness()
+    // newer fragment (start 600, end 2200) arrives first; the older (start -1000, end 0) arrives after.
+    h.p.add(h.frag('u2', 'A', 600, 2200, 'what is the weather in boston', false))
+    h.p.add(h.frag('u1', 'A', -1000, 0, 'tinyclaw', true))
+    await h.advance(5000)
+    expect(h.deliveries.length).toBe(1)
+    expect(h.deliveries[0]!.fragments.map(f => f.text)).toEqual(['tinyclaw', 'what is the weather in boston'])
+    expect(h.outcomes).toEqual([['u1', 'delivered'], ['u2', 'merged_into:u1']])
+  })
+  test('a held group waits while an OLDER utterance of the same speaker is still in STT', async () => {
+    let busy = true
+    const h = harness({ busy: () => busy })
+    h.p.add(h.frag('u2', 'A', 600, 2200, 'what is the weather in boston', false))
+    await h.advance(3000)
+    expect(h.outcomes).toEqual([])                 // not flushed alone as not_addressed
+    busy = false
+    // The older utterance: spoken BEFORE u2 (times relative to the original clock, which has moved on 3 s).
+    h.p.add(h.frag('u1', 'A', -4000, -3000, 'tinyclaw', true))
+    await h.advance(3000)
+    expect(h.deliveries[0]!.fragments.map(f => f.id)).toEqual(['u1', 'u2'])
   })
 })

@@ -6,7 +6,7 @@
  */
 
 import { existsSync, mkdirSync, chmodSync, realpathSync, statSync } from 'fs'
-import { homedir, tmpdir } from 'os'
+import { homedir } from 'os'
 import { dirname, isAbsolute, join, resolve } from 'path'
 
 export type VoiceConfig = {
@@ -51,11 +51,11 @@ export type ConfigContext = {
 export function loadVoiceConfig(env: Record<string, string | undefined>, ctx: ConfigContext): VoiceConfig {
   const home = ctx.home ?? homedir()
   const bot = safeName(ctx.botName ?? env.BOT_SESSION_NAME ?? 'default')
-  const uid = ctx.uid ?? (typeof process.getuid === 'function' ? process.getuid() : 0)
   const qaDir = env.DISCORD_VOICE_QA_DIR?.trim() || join(home, '.local', 'state', 'claude-voice', bot)
-  // Default roots: the bot's own media dir (~/claude-discord/<bot>/media when CLAUDE_CONFIG_DIR is
-  // ~/claude-discord/<bot>/.claude) and this uid's Claude scratch tree under the system temp dir.
-  const defaultRoots = [join(dirname(ctx.claudeHome), 'media'), join(tmpdir(), `claude-${uid}`)]
+  // Default root: the bot's own media dir only (~/claude-discord/<bot>/media when CLAUDE_CONFIG_DIR is
+  // ~/claude-discord/<bot>/.claude). NOT the whole /tmp/claude-<uid> tree, which holds every session's scratch
+  // files for this uid; add a narrower dir with DISCORD_VOICE_MEDIA_ROOTS if one is needed.
+  const defaultRoots = [join(dirname(ctx.claudeHome), 'media')]
   const extraRoots = (env.DISCORD_VOICE_MEDIA_ROOTS ?? '').split(':').map(s => s.trim()).filter(s => s && isAbsolute(s))
   return {
     enabled: env.DISCORD_VOICE === '1',
