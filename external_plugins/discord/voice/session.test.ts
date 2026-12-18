@@ -120,6 +120,24 @@ describe('notice gate (consent)', () => {
     expect(x.kinds('utterance').length).toBe(0)
   })
 
+  test('REJOIN: people who saw the LAST notice (< 24 h) are still not captured until THIS join\'s notice posts', async () => {
+    // Isolates the `listening` ordering from the per-user notice check: A and B already have a fresh
+    // notice timestamp from the first session, so only `listening = true` AFTER the post protects them.
+    const x = await joined()
+    await x.rt.callTool('voice_leave', {})
+    x.discord.postGate = deferred()
+    const rejoining = x.rt.callTool('voice_join', { channel_id: VC })
+    await flush()
+    expect(x.lib.conn.status()).toBe('ready')
+    x.lib.conn.talk(A, 40)
+    x.lib.conn.silence(A)
+    expect(x.lib.conn.subscribeCalls).toEqual([])
+    x.discord.postGate.resolve()
+    await rejoining
+    x.lib.conn.talk(A, 5)
+    expect(x.lib.conn.subscribeCalls).toEqual([A])
+  })
+
   test('a failed notice post makes the bot leave, and nothing is ever captured', async () => {
     const x = h()
     x.discord.failPost = true
