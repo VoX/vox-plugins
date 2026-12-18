@@ -36,6 +36,39 @@ describe('real @discordjs/voice, no network', () => {
     p.stop()
   })
 
+  test('waitForStatus ignores error events (entersState rejects on them) and times out cleanly', async () => {
+    const { EventEmitter } = await import('events')
+    const { waitForStatus } = await import('./adapter')
+    const t: any = new EventEmitter(); t.state = { status: 'signalling' }; t.on('error', () => {})   // the session always listens for errors
+    const p = waitForStatus(t, ['ready'], 2000)
+    setTimeout(() => t.emit('error', new Error('transient udp error')), 20)
+    setTimeout(() => { t.state = { status: 'ready' }; t.emit('stateChange', { status: 'signalling' }, { status: 'ready' }) }, 60)
+    expect(await p).toBe(true)
+    const t2: any = new EventEmitter(); t2.state = { status: 'signalling' }; t2.on('error', () => {})
+    expect(await waitForStatus(t2, ['ready'], 50)).toBe(false)
+  })
+
+  test('a streamed answer survives a 400 ms delivery gap (the default 5 missed frames cut it short)', async () => {
+    const { PassThrough } = await import('stream')
+    const lib = await loadVoiceLib()
+    const player = lib.createPlayer() as any
+    // No connection: let the player play to nobody, as the library allows with NoSubscriberBehavior.Play.
+    player[Object.getOwnPropertySymbols(player)[0]!].behaviors.noSubscriber = 'play'
+    const tone = (ms: number) => { const n = 24 * ms; const b = Buffer.alloc(n * 2); for (let i = 0; i < n; i++) b.writeInt16LE(Math.round(6000 * Math.sin(i / 9)), i * 2); return b }
+    const pcm = new PassThrough()
+    const tc = transcode(process.env.DISCORD_VOICE_FFMPEG ?? 'ffmpeg', ttsArgs(24000), pcm)
+    const res = player.play(tc.stdout)
+    pcm.write(tone(1000))
+    await new Promise(r => setTimeout(r, 1400))
+    pcm.write(tone(2000))
+    pcm.end()
+    let idle = false
+    player.onIdle(() => { idle = true })
+    for (let i = 0; i < 100 && !idle; i++) await new Promise(r => setTimeout(r, 100))
+    tc.kill()
+    expect(res.playbackMs()).toBeGreaterThan(2800)
+  }, 15000)
+
   test('receiveReady: only connection ready + networking ready/resuming + (no DAVE, protocol 0, or session ready)', () => {
     const st = (status: string, code?: number, dave?: unknown) => ({ state: { status, networking: { state: { code, dave } } } })
     expect(receiveReady(st('signalling'))).toBe(false)

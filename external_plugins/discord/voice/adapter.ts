@@ -14,6 +14,19 @@ import type { AccessLike, ConnStatus, DiscordSide, Health, VConn, VoiceLib, VPla
 import type { DunkLike } from './access'
 
 const RAW = Symbol('raw')
+
+export const MAX_MISSED_FRAMES = 250
+
+/** Resolve true once `target` is in one of `statuses`, false after `ms`. Ignores 'error' events. */
+export function waitForStatus(target: { state: { status: string }; on(ev: 'stateChange', cb: (o: unknown, n: { status: string }) => void): unknown; off(ev: 'stateChange', cb: (o: unknown, n: { status: string }) => void): unknown }, statuses: readonly string[], ms: number): Promise<boolean> {
+  if (statuses.includes(target.state.status)) return Promise.resolve(true)
+  return new Promise(resolve => {
+    const onChange = (_o: unknown, n: { status: string }) => { if (statuses.includes(n.status)) finish(true) }
+    const timer = setTimeout(() => finish(statuses.includes(target.state.status)), ms)
+    const finish = (v: boolean) => { clearTimeout(timer); target.off('stateChange', onChange); resolve(v) }
+    target.on('stateChange', onChange)
+  })
+}
 type WithRaw<T, R> = T & { [RAW]: R }
 
 /**
@@ -55,7 +68,10 @@ export async function loadVoiceLib(): Promise<VoiceLib> {
       selfMute: false,
     })),
     createPlayer: () => {
-      const p = V.createAudioPlayer({ behaviors: { noSubscriber: V.NoSubscriberBehavior.Pause } })
+      // maxMissedFrames: the default (5 frames = 100 ms) ends a STREAMED answer at the first network hiccup
+      // (measured: 900 ms of 3000 played after one 400 ms stall). 250 frames = 5 s of patience; the session's
+      // own watchdog handles a stream that is really dead.
+      const p = V.createAudioPlayer({ behaviors: { noSubscriber: V.NoSubscriberBehavior.Pause, maxMissedFrames: MAX_MISSED_FRAMES } })
       const wrapped: WithRaw<VPlayer, DV.AudioPlayer> = {
         [RAW]: p,
         // Ogg Opus in, demuxed by prism's pure-JS demuxer: no Opus encoder/decoder is needed.
@@ -74,16 +90,9 @@ export async function loadVoiceLib(): Promise<VoiceLib> {
       }
       return wrapped
     },
-    waitStatus: async (conn, statuses, ms) => {
-      const raw = (conn as WithRaw<VConn, DV.VoiceConnection>)[RAW]
-      if (statuses.includes(raw.state.status as ConnStatus)) return true
-      try {
-        await Promise.any(statuses.map(st => V.entersState(raw, st as DV.VoiceConnectionStatus, ms)))
-        return true
-      } catch {
-        return statuses.includes(raw.state.status as ConnStatus)
-      }
-    },
+    // Not entersState: it rejects on ANY 'error' event the connection emits (a transient UDP error during the
+    // DAVE handshake), which turned a recoverable hiccup into a failed join. This waits on state only.
+    waitStatus: (conn, statuses, ms) => waitForStatus((conn as WithRaw<VConn, DV.VoiceConnection>)[RAW], statuses, ms),
   }
 }
 
