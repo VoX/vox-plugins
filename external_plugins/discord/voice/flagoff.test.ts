@@ -102,3 +102,33 @@ test.skipIf(!canUnshare || !haveBase)('DISCORD_VOICE off: tools, instructions, s
 test.skipIf(canUnshare && haveBase)('flag-off equivalence SKIPPED: needs `unshare -rn` (no network) and the base commit in git history', () => {
   expect(canUnshare && haveBase).toBe(false)
 })
+
+test('start command (.mcp.json and npm start): a failed bun install starts on node_modules only if it exists', () => {
+  const mcp = JSON.parse(readFileSync(join(PLUGIN, '.mcp.json'), 'utf8')).mcpServers.discord.args[1] as string
+  const npm = JSON.parse(readFileSync(join(PLUGIN, 'package.json'), 'utf8')).scripts.start as string
+  const work = mkdtempSync(join(tmpdir(), 'voice-start-'))
+  try {
+    const bin = join(work, 'bin')
+    mkdirSync(bin)
+    // A fake bun: `install` fails or succeeds per INSTALL_OK; anything else "starts the server".
+    writeFileSync(join(bin, 'bun'), '#!/bin/sh\nif [ "$1" = install ]; then [ "$INSTALL_OK" = 1 ]; exit $?; fi\necho "server started: $*"\n')
+    spawnSync('chmod', ['+x', join(bin, 'bun')])
+    const run = (cmd: string, root: string, installOk: boolean) => spawnSync('sh', ['-c', cmd], {
+      cwd: root, encoding: 'utf8', env: { PATH: `${bin}:/usr/bin:/bin`, CLAUDE_PLUGIN_ROOT: root, INSTALL_OK: installOk ? '1' : '0' },
+    })
+    for (const cmd of [mcp, npm]) {
+      const withMods = join(work, `with-${cmd === mcp ? 'mcp' : 'npm'}`), without = join(work, `without-${cmd === mcp ? 'mcp' : 'npm'}`)
+      mkdirSync(join(withMods, 'node_modules'), { recursive: true }); mkdirSync(without)
+      const ok = run(cmd, without, true)
+      expect(ok.stdout).toContain('server started: server.ts')
+      const tolerated = run(cmd, withMods, false)
+      expect(tolerated.stdout).toContain('server started: server.ts')
+      expect(tolerated.stderr).toContain('bun install failed; starting with existing node_modules')
+      const refused = run(cmd, without, false)
+      expect(refused.status).toBe(1)
+      expect(refused.stdout).not.toContain('server started')
+    }
+  } finally {
+    rmSync(work, { recursive: true, force: true })
+  }
+})
