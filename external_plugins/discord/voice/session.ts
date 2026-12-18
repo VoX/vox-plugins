@@ -552,7 +552,7 @@ export class VoiceSession {
     // Fail fast on a style that is really a paragraph of direction: the TTS models read such text aloud.
     const style = validateStyle(a.style ?? this.ctx.config.ttsStyle)
     // Streaming makes the first audio fast whatever the length, so chunks only bound one request's size.
-    const chunks = chunkForTts(text, TTS_STREAM_CHUNK_CHARS, TTS_STREAM_CHUNK_CHARS)
+    const chunks = chunkForTts(text, TTS_STREAM_CHUNK_CHARS)
     const resp = a.internal ? { responseId: this.ctx.respId(), toUserId: null } : this.noteResponse({ tool: 'voice_speak', text, inReplyTo: a.inReplyTo ?? null })
     const answering = a.internal ? null : a.toUserId ?? resp.toUserId ?? this.lastAddressed
     if (a.interrupt) this.stop('interrupt')

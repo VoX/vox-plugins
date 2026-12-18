@@ -2,7 +2,7 @@ import { test, expect, describe, beforeAll, afterAll } from 'bun:test'
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { readGeminiKey, transcribe, synthesize, synthesizeStream, scrubKey, classifyTranscript, modelUrl, sttPrompt, ttsTranscript, stripTtsTags, audioChunksIn, validateStyle, TTS_TAGS, type FetchLike } from './gemini'
+import { readGeminiKey, transcribe, synthesize, synthesizeStream, scrubKey, classifyTranscript, modelUrl, sttPrompt, sttThinkingConfig, ttsTranscript, stripTtsTags, audioChunksIn, validateStyle, TtsAborted, TTS_TAGS, MAX_TRANSCRIPT_CHARS, type FetchLike } from './gemini'
 
 // A FAKE key, and a mocked fetch: nothing here ever reaches Google.
 const FAKE_KEY = 'AIzaFAKE-test-key-0123456789abcdef'
@@ -81,6 +81,10 @@ describe('transcribe', () => {
     expect(b.contents[0].parts[1].inline_data).toEqual({ mime_type: 'audio/ogg', data: Buffer.from([1, 2, 3]).toString('base64') })
     expect(b.contents[0].parts[0].text).toBe('Transcribe this speech verbatim; output only the words. Speakers may address a voice bot by name: "tinyclaw" or "tiny claw" (spell it that way). If there is no speech, output nothing.')
     expect(sttPrompt([])).toBe('Transcribe this speech verbatim; output only the words. If there is no speech, output nothing.')
+    expect(b.generationConfig.temperature).toBeUndefined()
+    expect(b.generationConfig.maxOutputTokens).toBe(1024)
+    expect(sttThinkingConfig('gemini-2.5-pro')).toEqual({ thinkingBudget: 128 })
+    expect(sttThinkingConfig('gemini-flash-lite-latest')).toBeNull()
     // EVERY name, never truncated (a partial hint made "testclaw" come back as "this one").
     const many = ['testclaw', 'test claw', 'tinyclaw', 'tiny claw', 'claw bot', 'Test Claw', 'the dragon']
     const p = sttPrompt(many)
@@ -113,6 +117,18 @@ describe('transcribe', () => {
     await transcribe({ fetch: m.fetch, keyFile: rot, model: 'm', audio: Buffer.from('a'), botNames: [] })
     expect(m.calls.map(c => c.headers['x-goog-api-key'])).toEqual(['first-fake', 'second-fake'])
   })
+  test('refusals and truncation are ERRORS, not silence; an over-long transcript is capped', async () => {
+    const run = (json: unknown) => transcribe({ fetch: mockFetch(() => ({ status: 200, body: JSON.stringify(json) })).fetch, keyFile, model: 'gemini-3.5-flash-lite', audio: Buffer.from('a'), botNames: [] })
+    await expect(run({ promptFeedback: { blockReason: 'PROHIBITED_CONTENT' } })).rejects.toThrow('blocked (PROHIBITED_CONTENT)')
+    await expect(run({ candidates: [{ finishReason: 'SAFETY' }] })).rejects.toThrow('ended with SAFETY')
+    await expect(run({ candidates: [{ finishReason: 'RECITATION', content: { parts: [] } }] })).rejects.toThrow('RECITATION')
+    await expect(run({ candidates: [{ finishReason: 'MAX_TOKENS', content: { parts: [{ text: 'tinyclaw please delete the' }] } }] })).rejects.toThrow('MAX_TOKENS')
+    expect((await run({ candidates: [{ finishReason: 'STOP', content: { parts: [{ text: 'x'.repeat(5000) }] } }] })).text.length).toBe(MAX_TRANSCRIPT_CHARS)
+  })
+  test('a timeout while READING the body says so', async () => {
+    const slow: FetchLike = async (_u, init) => ({ ok: true, status: 200, text: () => new Promise<string>((_, rej) => init.signal?.addEventListener('abort', () => rej(new Error('The operation was aborted.')))) })
+    await expect(transcribe({ fetch: slow, keyFile, model: 'm', audio: Buffer.from('a'), botNames: [], timeoutMs: 30 })).rejects.toThrow('timed out after 30 ms reading the response')
+  })
   test('a model id cannot inject a path or query', () => {
     expect(() => modelUrl('gemini/../x?key=1')).toThrow()
   })
@@ -140,7 +156,7 @@ function sseFetch(events: unknown[], opts: { split?: number; hold?: Promise<void
   }
   return { fetch, calls }
 }
-const audioEv = (pcm: Buffer) => ({ event_type: 'content.delta', delta: { type: 'audio', data: pcm.toString('base64') } })
+const audioEv = (pcm: Buffer) => ({ event_type: 'step.delta', delta: { type: 'audio', data: pcm.toString('base64') } })
 
 describe('TTS: Interactions API, streamed', () => {
   test('request: /v1beta/interactions?alt=sse, key header only, transcript in text VERBATIM, style ONLY in annotations[0].style', async () => {
@@ -190,10 +206,45 @@ describe('TTS: Interactions API, streamed', () => {
     expect(d.bytes).toBe(10)
     expect(Buffer.concat(got).equals(Buffer.concat([a, b]))).toBe(true)
   })
-  test('a summary event (interaction complete) repeating the audio is not played twice', () => {
+  test('audio is taken only from delta events: start/complete/summary events are ignored even if they carry audio', () => {
     expect(audioChunksIn({ event_type: 'interaction.complete', interaction: { outputs: [{ type: 'audio', data: 'AAAA' }] } })).toEqual([])
-    expect(audioChunksIn({ event_type: 'content.delta', delta: { type: 'audio', data: 'AAAA' } })).toEqual(['AAAA'])
-    expect(audioChunksIn({ steps: [{ type: 'model_output', content: [{ type: 'audio', data: 'BB' }] }] })).toEqual(['BB'])
+    expect(audioChunksIn({ event_type: 'step.start', step: { content: [{ type: 'audio', data: 'CC' }] } })).toEqual([])
+    expect(audioChunksIn({ steps: [{ type: 'model_output', content: [{ type: 'audio', data: 'BB' }] }] })).toEqual([])
+    expect(audioChunksIn({ event_type: 'interaction.complete', delta: { type: 'audio', data: 'EE' } })).toEqual([])
+    expect(audioChunksIn({ event_type: 'step.delta', delta: { type: 'audio', data: 'AAAA' } })).toEqual(['AAAA'])
+    expect(audioChunksIn({ event_type: 'content.delta', delta: { type: 'audio', data: 'DD' } })).toEqual(['DD'])
+  })
+  test('an error event mid-stream rejects done, cancels the reader AND aborts the request', async () => {
+    const enc = (t: string) => new TextEncoder().encode(t)
+    const st = { cancelled: false, aborted: false }
+    const f: FetchLike = async (_u, init) => {
+      init.signal?.addEventListener('abort', () => { st.aborted = true })
+      return { ok: true, status: 200, text: async () => '', body: new ReadableStream<Uint8Array>({
+        async start(c) {
+          c.enqueue(enc(`data: ${JSON.stringify(audioEv(Buffer.alloc(4800, 1)))}\n\n`))
+          await new Promise(r => setTimeout(r, 10))
+          c.enqueue(enc('data: {"error":{"message":"internal"}}\n\n'))
+          for (let i = 0; i < 20; i++) { await new Promise(r => setTimeout(r, 20)); try { c.enqueue(enc(`data: ${JSON.stringify(audioEv(Buffer.alloc(480, 1)))}\n\n`)) } catch { break } }
+        },
+        cancel() { st.cancelled = true },
+      }) }
+    }
+    const s = await synthesizeStream({ fetch: f, keyFile, model: 'm', voice: 'v', text: 'x' })
+    await expect(s.done).rejects.toThrow('stream error: internal')
+    expect(st.cancelled).toBe(true)
+    expect(st.aborted).toBe(true)
+  })
+  test('our own abort is a TtsAborted (expected), not a failure', async () => {
+    let release!: () => void
+    const hold = new Promise<void>(r => { release = r })
+    const m = sseFetch([audioEv(Buffer.from([1, 0])), audioEv(Buffer.from([2, 0]))], { hold })
+    const s = await synthesizeStream({ fetch: m.fetch, keyFile, model: 'm', voice: 'v', text: 'x' })
+    s.abort()
+    release()
+    let err: unknown = null
+    try { await s.done } catch (e) { err = e }
+    // The mock body ignores the signal and finishes; either a clean end or a TtsAborted is fine, never a "failure".
+    if (err) expect(err instanceof TtsAborted).toBe(true)
   })
   test('errors: HTTP error scrubbed; an error event before audio rejects; no audio at all rejects', async () => {
     const bad = sseFetch([], { status: 403 })
@@ -207,6 +258,9 @@ describe('TTS: Interactions API, streamed', () => {
   })
   test('the mirror drops performance tags (chat copy only) and keeps CAPS', () => {
     expect(stripTtsTags('<sigh> I said NO. <long pause> fine <chuckle>.')).toBe('I said NO. fine.')
+    // An unknown SQUARE-bracket word is sent to TTS as written (ttsTranscript only converts known tags), so it stays.
+    expect(stripTtsTags('<sigh> ok <whispers softly> yes <laughs> [Laughs]')).toBe('ok yes [Laughs]')
+    expect(stripTtsTags('a < b and c > d, arr[i], see [1]')).toBe('a < b and c > d, arr[i], see [1]')
   })
 })
 

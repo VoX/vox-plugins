@@ -145,19 +145,44 @@ describe('synthetic ids', () => {
 })
 
 describe('TTS chunking', () => {
-  test('short text is one chunk', () => {
+  // Nothing is ever dropped or rewritten: the chunks, re-joined, ARE the input (whitespace at cuts aside).
+  const same = (chunks: string[], text: string) => expect(chunks.join(' ').replace(/\s+/g, ' ')).toBe(text.trim().replace(/\s+/g, ' '))
+  test('short text is one chunk, verbatim', () => {
     expect(chunkForTts('it is 4pm. go to bed.')).toEqual(['it is 4pm. go to bed.'])
   })
-  test('long text: first chunk is the first sentence; the rest packed ≤ max; nothing lost', () => {
-    const text = 'First sentence here. ' + Array.from({ length: 20 }, (_, i) => `Sentence number ${i} has a few more words in it.`).join(' ')
-    const chunks = chunkForTts(text, 120, 60)
-    expect(chunks[0]).toBe('First sentence here.')
-    expect(chunks.every(c => c.length <= 120)).toBe(true)
-    expect(chunks.join(' ').replace(/\s+/g, ' ')).toBe(text.trim().replace(/\s+/g, ' '))
+  test('decimals, versions, domains, times, e.g., ellipses and bare punctuation are never altered', () => {
+    for (const t of ['it is 72.5 degrees and gemini 3.5 is fine', 'update to v1.2.3 from example.com today', 'pick one, e.g. the red one',
+      '...fine. whatever.', 'hm. ... ok then.', '?!', 'ok. <sigh> fine.', 'meet at 6.30 tonight']) {
+      expect(chunkForTts(t, 600)).toEqual([t])
+      same(splitSentences(t), t)
+    }
+    // Even when the text must be cut, a decimal or a version is not a cut point.
+    const long = 'The reading was 72.5 degrees. ' + 'Version v1.2.3 is out, e.g. on example.com today. '.repeat(20)
+    const ch = chunkForTts(long, 120)
+    same(ch, long)
+    expect(ch.some(c => /72\.$/.test(c) || /^5 /.test(c))).toBe(false)
+    expect(ch.every(c => c.length <= 120)).toBe(true)
   })
-  test('a run-on sentence is hard-split at punctuation or spaces, never mid-word when avoidable', () => {
+  test('a cut never falls inside a <tag> (two-word tags included)', () => {
+    const words = 'blah '.repeat(118) + 'blah'
+    for (let pad = 0; pad < 10; pad++) {
+      const t = words.slice(0, 594 - pad) + ' <long pause> and the rest of it goes on here.'
+      const ch = chunkForTts(t, 600)
+      same(ch, t)
+      for (const c of ch) expect((c.match(/</g) ?? []).length).toBe((c.match(/>/g) ?? []).length)
+    }
+  })
+  test('chunks are packed: the first is not a lone short sentence; each ≤ max; cuts at sentence ends when possible', () => {
+    const body = 'This is a fairly ordinary sentence that goes on for a while. '.repeat(10)
+    const ch = chunkForTts('Yeah. ' + body, 600)
+    expect(ch[0]!.startsWith('Yeah. This is')).toBe(true)
+    expect(ch.every(c => c.length <= 600)).toBe(true)
+    expect(ch.every(c => /[.!?…]$/.test(c))).toBe(true)
+    same(ch, 'Yeah. ' + body)
+  })
+  test('a run-on sentence is cut at spaces, never mid-word when avoidable', () => {
     const long = Array.from({ length: 60 }, (_, i) => `word${i}`).join(' ')
-    const chunks = chunkForTts(long, 50, 30)
+    const chunks = chunkForTts(long, 50)
     expect(chunks.every(c => c.length <= 50)).toBe(true)
     expect(chunks.join(' ')).toBe(long)
   })

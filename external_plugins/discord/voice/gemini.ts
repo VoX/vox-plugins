@@ -19,6 +19,7 @@
 
 import { readFileSync, statSync } from 'fs'
 import { PassThrough, type Readable } from 'stream'
+import { validVoiceName } from './names'
 
 export type FetchLike = (url: string, init: { method: string; headers: Record<string, string>; body: string; signal?: AbortSignal }) => Promise<{
   ok: boolean
@@ -89,9 +90,14 @@ async function callGemini(opts: {
       })
     } catch (e) {
       const aborted = ac.signal.aborted
-      throw new Error(aborted ? `gemini ${opts.model}: timed out after ${opts.timeoutMs} ms` : scrubKey(`gemini ${opts.model}: ${(e as Error)?.message ?? e}`, key))
+      throw new Error(aborted ? `gemini ${opts.model}: timed out after ${opts.timeoutMs} ms waiting for a response` : scrubKey(`gemini ${opts.model}: ${(e as Error)?.message ?? e}`, key))
     }
-    const text = await res.text()
+    let text: string
+    try { text = await res.text() } catch (e) {
+      throw new Error(ac.signal.aborted
+        ? `gemini ${opts.model}: timed out after ${opts.timeoutMs} ms reading the response`
+        : scrubKey(`gemini ${opts.model}: reading the response failed: ${(e as Error)?.message ?? e}`, key))
+    }
     if (!res.ok) throw new Error(scrubKey(`gemini ${opts.model}: HTTP ${res.status}: ${text.slice(0, 300)}`, key))
     try { return JSON.parse(text) } catch { throw new Error(`gemini ${opts.model}: response was not JSON`) }
   } finally {
@@ -108,7 +114,9 @@ async function callGemini(opts: {
 export function sttPrompt(botNames: readonly string[]): string {
   const seen = new Set<string>()
   const names: string[] = []
-  for (const n of botNames.map(x => x.trim()).filter(Boolean)) {
+  // Validated and normalised (lowercase, letters/digits/spaces only, ≤ 3 words): a name can never carry a quote
+  // or an instruction into the prompt.
+  for (const n of botNames.map(x => validVoiceName(x)).filter((x): x is string => x !== null)) {
     if (seen.has(n.toLowerCase())) continue
     seen.add(n.toLowerCase())
     names.push(n)
@@ -119,10 +127,21 @@ export function sttPrompt(botNames: readonly string[]): string {
   return `Transcribe this speech verbatim; output only the words.${hint} If there is no speech, output nothing.`
 }
 
-/** Gemini 2.x takes a thinking BUDGET; 3.x takes a thinking LEVEL. Either way: as little as the model allows. */
-export function sttThinkingConfig(model: string): Record<string, unknown> {
-  return /^gemini-2\./.test(model) ? { thinkingBudget: 0 } : { thinkingLevel: 'minimal' }
+/**
+ * Gemini 2.x takes a thinking BUDGET (2.5 Pro cannot go below 128); 3.x takes a thinking LEVEL. An alias with
+ * no version in it (…-latest) gets no thinking config at all rather than a guess the API may reject.
+ */
+export function sttThinkingConfig(model: string): Record<string, unknown> | null {
+  if (/^gemini-2\.\d+-pro/.test(model)) return { thinkingBudget: 128 }
+  if (/^gemini-2\./.test(model)) return { thinkingBudget: 0 }
+  if (/^gemini-[3-9]\./.test(model)) return { thinkingLevel: 'minimal' }
+  return null
 }
+
+/** Output tokens an STT answer may use: 60 s of speech is well under 300 words. */
+export const STT_MAX_OUTPUT_TOKENS = 1024
+/** Longest transcript ever handed on (a model gone wrong must not deliver an essay). */
+export const MAX_TRANSCRIPT_CHARS = 2000
 
 export async function transcribe(opts: {
   fetch: FetchLike
@@ -143,11 +162,24 @@ export async function transcribe(opts: {
         { text: sttPrompt(opts.botNames) },
         { inline_data: { mime_type: 'audio/ogg', data: opts.audio.toString('base64') } },
       ] }],
-      generationConfig: { thinkingConfig: sttThinkingConfig(opts.model), temperature: 0 },
+      generationConfig: {
+        maxOutputTokens: STT_MAX_OUTPUT_TOKENS,
+        ...(sttThinkingConfig(opts.model) ? { thinkingConfig: sttThinkingConfig(opts.model) } : {}),
+      },
     },
   })
-  const parts = json?.candidates?.[0]?.content?.parts
-  const text = Array.isArray(parts) ? parts.map((p: any) => (typeof p?.text === 'string' && !p?.thought ? p.text : '')).join('').trim() : ''
+  // A refusal is not silence: a blocked prompt or a SAFETY/RECITATION finish must not read as "no speech", and
+  // a MAX_TOKENS answer is a truncated transcript that must not be acted on.
+  const block = json?.promptFeedback?.blockReason
+  if (block) throw new Error(`gemini ${opts.model}: transcription blocked (${String(block)})`)
+  const cand = json?.candidates?.[0]
+  const finish = String(cand?.finishReason ?? '')
+  if (finish && finish !== 'STOP' && finish !== 'FINISH_REASON_UNSPECIFIED') {
+    throw new Error(`gemini ${opts.model}: transcription ended with ${finish}`)
+  }
+  const parts = cand?.content?.parts
+  const raw = Array.isArray(parts) ? parts.map((p: any) => (typeof p?.text === 'string' && !p?.thought ? p.text : '')).join('').trim() : ''
+  const text = raw.length > MAX_TRANSCRIPT_CHARS ? raw.slice(0, MAX_TRANSCRIPT_CHARS) : raw
   return { text, ms: Date.now() - t0 }
 }
 
@@ -194,7 +226,9 @@ export function ttsTranscript(text: string): string {
 
 /** For the text-chat mirror only: what was SAID, without the performance tags. */
 export function stripTtsTags(text: string): string {
-  return text.replace(new RegExp(`[<\\[](${TAG_ALT})[>\\]]`, 'gi'), ' ').replace(/[ \t]{2,}/g, ' ').replace(/ ([,.!?…])/g, '$1').trim()
+  // Known tags in either bracket, and ANY short <word word> in angle brackets: the model performs those rather
+  // than reading them, so the chat copy should not show them either.
+  return text.replace(new RegExp(`[<\\[](${TAG_ALT})[>\\]]`, 'gi'), ' ').replace(/<[a-z][a-z' -]{0,30}>/gi, ' ').replace(/[ \t]{2,}/g, ' ').replace(/ ([,.!?…])/g, '$1').trim()
 }
 
 export function validateStyle(style: string | null | undefined): string {
@@ -224,24 +258,28 @@ export function interactionsUrl(stream: boolean): string {
 }
 
 /**
- * Every `{ type: "audio", data: <base64> }` object inside one SSE event, in order. Events that SUMMARISE a
- * finished interaction (an event_type ending in complete/stop/done) are skipped, so audio already streamed
- * as deltas is never played twice. (That the summary repeats the audio is an assumption to check live.)
+ * The audio in one SSE event. Audio is taken ONLY from delta events (`event_type` "step.delta", as the
+ * Interactions API documents; any "*.delta" is accepted), from the event's `delta` — never from start,
+ * complete or summary events, which may repeat what was already streamed.
  */
 export function audioChunksIn(ev: unknown): string[] {
-  const kind = (ev as { event_type?: unknown } | null)?.event_type
-  if (typeof kind === 'string' && /(complete|completed|stop|done)$/i.test(kind)) return []
+  const e = ev as { event_type?: unknown; delta?: unknown } | null
+  if (!e || typeof e !== 'object') return []
+  if (typeof e.event_type !== 'string' || !/(^|\.)delta$/i.test(e.event_type)) return []
   const out: string[] = []
   const walk = (v: unknown, depth: number): void => {
-    if (depth > 16 || v === null || typeof v !== 'object') return
+    if (depth > 8 || v === null || typeof v !== 'object') return
     if (Array.isArray(v)) { for (const x of v) walk(x, depth + 1); return }
     const o = v as Record<string, unknown>
     if (o.type === 'audio' && typeof o.data === 'string') { out.push(o.data); return }
     for (const k of Object.keys(o)) walk(o[k], depth + 1)
   }
-  walk(ev, 0)
+  walk(e.delta, 0)
   return out
 }
+
+/** Our own abort (stop, barge-in, leave): callers treat it as expected, not as an error to log. */
+export class TtsAborted extends Error {}
 
 export type TtsStream = {
   /** Raw s16le mono PCM at `rate`, written as the SSE events arrive. Pipe it to ffmpeg. */
@@ -300,6 +338,7 @@ export async function synthesizeStream(opts: {
   let resolveFirst!: (ms: number) => void, rejectFirst!: (e: Error) => void
   const first = new Promise<number>((a, b) => { resolveFirst = a; rejectFirst = b })
   let gotFirst = false
+  let userAborted = false
   const onEvent = (data: string) => {
     if (!data || data === '[DONE]') return
     let ev: unknown
@@ -327,11 +366,19 @@ export async function synthesizeStream(opts: {
     if (res.body) {
       const reader = res.body.getReader()
       const dec = new TextDecoder()
-      for (;;) {
-        const { value, done } = await reader.read()
-        if (done) break
-        buffered += dec.decode(value, { stream: true })
-        flushEvents(false)
+      try {
+        for (;;) {
+          const { value, done } = await reader.read()
+          if (done) break
+          buffered += dec.decode(value, { stream: true })
+          flushEvents(false)
+        }
+      } catch (e) {
+        // An error event (or anything else) ends OUR side of the stream: release the connection, don't leave
+        // the server streaming into a reader nobody reads.
+        try { await reader.cancel() } catch {}
+        ac.abort()
+        throw e
       }
       buffered += dec.decode()
     } else {
@@ -347,13 +394,16 @@ export async function synthesizeStream(opts: {
     return r
   }, e => {
     clearTimeout(total); if (firstTimer) clearTimeout(firstTimer)
-    const err = ac.signal.aborted ? fail(gotFirst ? 'aborted' : 'timed out waiting for audio') : (e instanceof Error && e.message.startsWith(`gemini ${opts.model}`) ? e : fail(String((e as Error)?.message ?? e)))
+    const err = e instanceof Error && e.message.startsWith(`gemini ${opts.model}`) ? e
+      : userAborted ? new TtsAborted(`gemini ${opts.model}: aborted`)
+      : ac.signal.aborted ? fail(gotFirst ? 'stream timed out' : 'timed out waiting for audio')
+      : fail(String((e as Error)?.message ?? e))
     pcm.destroy(err)
     throw err
   })
   done.catch(e => rejectFirst(e as Error))
   const firstAudioMs = await first
-  return { pcm, rate: TTS_SAMPLE_RATE, firstAudioMs, done, abort: () => ac.abort() }
+  return { pcm, rate: TTS_SAMPLE_RATE, firstAudioMs, done, abort: () => { userAborted = true; ac.abort() } }
 }
 
 /** Whole-clip TTS (the Phase 0 spike): the stream, collected. */

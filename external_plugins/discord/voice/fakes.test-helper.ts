@@ -211,7 +211,7 @@ export function geminiMock(): GeminiMock {
         if (m.ttsFail) return { ok: false, status: 500, text: async () => 'tts down' }
         const half = pcm.length / 2
         const sse = [pcm.subarray(0, half), pcm.subarray(half)]
-          .map(p => `data: ${JSON.stringify({ event_type: 'content.delta', delta: { type: 'audio', data: p.toString('base64') } })}\n\n`).join('')
+          .map(p => `data: ${JSON.stringify({ event_type: 'step.delta', delta: { type: 'audio', data: p.toString('base64') } })}\n\n`).join('')
         return { ok: true, status: 200, text: async () => sse }
       }
       m.sttCalls++

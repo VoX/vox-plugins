@@ -45,6 +45,30 @@ export function defaultVoiceNames(username: string, displayName?: string | null)
   return [...out]
 }
 
+/**
+ * Words too common to be a name: a name that is one of these (or a near match of one) would make ordinary
+ * chatter "addressed" and deliver everything. Checked after normalising.
+ */
+const COMMON_WORDS = new Set([
+  'okay', 'yeah', 'yes', 'yep', 'nope', 'what', 'that', 'this', 'there', 'here', 'with', 'have', 'your', 'about',
+  'would', 'could', 'should', 'thing', 'think', 'right', 'well', 'just', 'like', 'know', 'really', 'sure',
+  'hello', 'hey there', 'thanks', 'thank you', 'please', 'sorry', 'maybe', 'good', 'great', 'cool', 'nice',
+  'they', 'them', 'then', 'than', 'when', 'where', 'which', 'were', 'will', 'want', 'going', 'gonna', 'come',
+  'look', 'make', 'time', 'some', 'game', 'play', 'stop', 'wait', 'bot', 'the bot', 'everyone', 'guys',
+])
+
+/**
+ * Whether a name is safe to listen for: at least 4 letters/digits once normalised, at most 3 words, and not a
+ * common word. Returns the normalised name, or null with no name to use.
+ */
+export function validVoiceName(name: string): string | null {
+  const n = normalizeSpeech(name)
+  if (n.replace(/ /g, '').length < 4) return null
+  if (n.split(' ').length > 3) return null
+  if (COMMON_WORDS.has(n)) return null
+  return n
+}
+
 /** Optimal-string-alignment Damerau-Levenshtein distance (adjacent transpositions cost 1). */
 export function damerauLevenshtein(a: string, b: string): number {
   const n = a.length, m = b.length
@@ -91,7 +115,8 @@ export type NameMatch = {
 export function matchName(transcript: string, names: readonly string[]): NameMatch {
   const words = normalizeSpeech(transcript).split(' ').filter(Boolean)
   const best: NameMatch = { score: 0, name: '', window: '', at: -1, words: words.length, verdict: 'none' }
-  const normNames = names.map(normalizeSpeech).filter(Boolean)
+  // Only valid names count, whoever built the list: a 2-letter or common-word "name" would match chatter.
+  const normNames = names.map(n => validVoiceName(n)).filter((n): n is string => n !== null)
   for (let i = 0; i < words.length; i++) {
     for (let len = 1; len <= 3 && i + len <= words.length; len++) {
       const win = words.slice(i, i + len).join(' ')
