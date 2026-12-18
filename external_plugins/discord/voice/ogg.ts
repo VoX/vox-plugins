@@ -30,8 +30,29 @@ export function oggCrc32(buf: Uint8Array): number {
   return crc >>> 0
 }
 
-/** Samples per packet at 48 kHz. Discord's clients send 20 ms frames, so each packet advances the granule by 960. */
+/** Samples per packet at 48 kHz for Discord's usual 20 ms frames; the real count is read from each packet's TOC. */
 export const SAMPLES_PER_PACKET = 960
+
+/**
+ * Samples (at 48 kHz) one Opus packet decodes to, from its TOC byte (RFC 6716 §3.1): the config gives the
+ * frame size, the code gives the frame count. Falls back to 960 for a packet too short to parse.
+ */
+export function opusPacketSamples(pkt: Uint8Array): number {
+  if (pkt.length < 1) return SAMPLES_PER_PACKET
+  const toc = pkt[0]!
+  const config = toc >> 3
+  let frame: number
+  if (config < 12) frame = [480, 960, 1920, 2880][config & 3]!          // SILK: 10/20/40/60 ms
+  else if (config < 16) frame = [480, 960][config & 1]!                 // Hybrid: 10/20 ms
+  else frame = [120, 240, 480, 960][config & 3]!                         // CELT: 2.5/5/10/20 ms
+  const code = toc & 3
+  let frames: number
+  if (code === 0) frames = 1
+  else if (code === 1 || code === 2) frames = 2
+  else { if (pkt.length < 2) return SAMPLES_PER_PACKET; frames = pkt[1]! & 0x3f }
+  const n = frame * frames
+  return n > 0 && n <= 5760 ? n : SAMPLES_PER_PACKET                     // a packet is at most 120 ms
+}
 const SAMPLE_RATE = 48_000
 /** A single page carries at most 255 lacing values; stay well under so one oversize packet still fits. */
 const MAX_SEGMENTS_PER_PAGE = 240
@@ -111,6 +132,7 @@ export class OggOpusWriter {
   private granule = 0n
   private ended = false
   packetCount = 0
+  samples = 0
 
   constructor(serial?: number) {
     this.serial = (serial ?? Math.floor(Math.random() * 0xffffffff)) >>> 0
@@ -118,9 +140,9 @@ export class OggOpusWriter {
     this.pages.push(buildPage({ serial: this.serial, seq: this.seq++, granule: 0n, flags: 0, packets: [opusTags()] }))
   }
 
-  /** Milliseconds of audio pushed so far (960 samples per packet at 48 kHz). */
+  /** Milliseconds of audio pushed so far, from each packet's own frame size. */
   get durationMs(): number {
-    return Math.round((this.packetCount * SAMPLES_PER_PACKET * 1000) / SAMPLE_RATE)
+    return Math.round((this.samples * 1000) / SAMPLE_RATE)
   }
 
   push(packet: Buffer): void {
@@ -131,7 +153,9 @@ export class OggOpusWriter {
     this.pending.push(packet)
     this.pendingSegs += n
     this.packetCount++
-    this.granule += BigInt(SAMPLES_PER_PACKET)
+    const samples = opusPacketSamples(packet)
+    this.samples += samples
+    this.granule += BigInt(samples)
   }
 
   private flush(last: boolean): void {

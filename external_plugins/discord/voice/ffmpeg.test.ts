@@ -78,7 +78,11 @@ describe('ffmpeg for real (local, no network)', () => {
     // flag. What this asserts is that our flag is the whitelist in force — the refusal names 'pipe', not
     // ffmpeg's default — so the guard still holds on a build whose defaults are looser.
     const sdp = Buffer.from('v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=x\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 47123 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n')
-    const args = playArgs(1).map(x => (x === 'error' ? 'info' : x))  // keep the protocol message in stderr
+    // The format whitelist would refuse an SDP before any protocol is opened; drop it here so this test still
+    // isolates the PROTOCOL whitelist (a format added to the list later must not reopen nested URLs).
+    const pa = playArgs(1)
+    const fi = pa.indexOf('-format_whitelist')
+    const args = [...pa.slice(0, fi), ...pa.slice(fi + 2)].map(x => (x === 'error' ? 'info' : x))  // keep the protocol message in stderr
     const r = spawnSync(FFMPEG, args, { input: sdp, encoding: 'utf8', timeout: 10_000 })
     expect(r.stdout.length).toBe(0)
     expect(r.stderr).toContain("Protocol 'rtp' not on whitelist 'pipe'")
@@ -101,6 +105,42 @@ describe('ffmpeg for real (local, no network)', () => {
     await t.done
     expect(firstAudioAt).toBeGreaterThan(0)
     expect(firstAudioAt).toBeLessThan(1000)
+  })
+
+  test('an input that was already DESTROYED (died while queued) still ends ffmpeg promptly — no wedge', async () => {
+    const { PassThrough } = await import('stream')
+    const dead = new PassThrough(); dead.on('error', () => {})
+    dead.write(Buffer.alloc(100)); dead.destroy(new Error('socket timeout while queued'))
+    await new Promise(r => setTimeout(r, 20))
+    const t = transcode(FFMPEG, playArgs(1), dead)
+    t.stdout.resume()
+    const r = await Promise.race([t.done.then(() => 'ended', () => 'ended (error)'), new Promise(res => setTimeout(() => res('STILL RUNNING'), 4000))])
+    expect(r).not.toBe('STILL RUNNING')
+    t.kill()
+  })
+
+  test('kill() ends a process whose stdin is still open, quickly, and done RESOLVES (our kill is not an error)', async () => {
+    const { PassThrough } = await import('stream')
+    const feed = new PassThrough()
+    const t = transcode(FFMPEG, ttsArgs(24000), feed)
+    t.stdout.resume()
+    const iv = setInterval(() => feed.write(Buffer.alloc(4800)), 100)
+    await new Promise(r => setTimeout(r, 400))
+    const t0 = Date.now()
+    t.kill()
+    const r = await Promise.race([t.done.then(() => 'resolved', e => `rejected: ${(e as Error).message}`), new Promise(res => setTimeout(() => res('STILL RUNNING'), 5000))])
+    clearInterval(iv)
+    expect(r).toBe('resolved')
+    expect(Date.now() - t0).toBeLessThan(3500)
+  })
+
+  test('format/codec whitelists: common audio plays; anything else is refused before it is parsed', () => {
+    const mp3 = spawnSync(FFMPEG, ['-v', 'error', '-f', 'lavfi', '-i', 'sine=duration=1', '-c:a', 'libmp3lame', '-f', 'mp3', 'pipe:1'], { maxBuffer: 1 << 24 }).stdout
+    expect(spawnSync(FFMPEG, playArgs(1), { input: mp3, maxBuffer: 1 << 24 }).stdout.length).toBeGreaterThan(1000)
+    const sdp = Buffer.from('v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=x\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 47123 RTP/AVP 0\r\n')
+    const r = spawnSync(FFMPEG, playArgs(1), { input: sdp, encoding: 'utf8' })
+    expect(r.stdout.length).toBe(0)
+    expect(r.stderr).toContain("Format not on whitelist")
   })
 
   test('the -t cap holds on a pipe: a long input is cut at MAX_PLAY_SECONDS', () => {

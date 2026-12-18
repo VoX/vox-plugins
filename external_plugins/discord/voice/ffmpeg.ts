@@ -27,6 +27,14 @@ export function clampVolume(v: unknown): number {
 const OUT = ['-c:a', 'libopus', '-b:a', '96k', '-ar', '48000', '-ac', '2', '-page_duration', '20000', '-flush_packets', '1', '-f', 'ogg', 'pipe:1']
 const HEAD = ['-hide_banner', '-loglevel', 'error', '-nostdin']
 
+// What an untrusted file may be parsed as, and decoded with. The protocol whitelist stops a crafted input
+// from opening other URLs; these stop it from reaching the long tail of demuxers and decoders at all.
+export const PLAY_FORMATS = 'mp3,ogg,wav,flac,mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,aac,aiff,w64'
+export const PLAY_CODECS = 'mp3,mp3float,vorbis,opus,libopus,flac,aac,aac_fixed,alac,' +
+  'pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_f64le,pcm_u8,pcm_s16be,pcm_s24be,pcm_s32be,pcm_mulaw,pcm_alaw'
+/** After SIGTERM, how long ffmpeg gets before SIGKILL. */
+export const KILL_GRACE_MS = 2000
+
 /** Raw PCM from TTS (s16le mono at `rate`) to Ogg Opus. */
 export function ttsArgs(rate: number, volume = 1): string[] {
   if (!Number.isInteger(rate) || rate < 8000 || rate > 96000) throw new Error(`bad PCM rate ${rate}`)
@@ -36,6 +44,7 @@ export function ttsArgs(rate: number, volume = 1): string[] {
     // The format is given, so skip stream analysis: by default it reads up to 5 s of input before encoding
     // anything, which for streamed TTS means waiting for the whole answer.
     '-analyzeduration', '0', '-probesize', '32',
+    '-format_whitelist', 's16le', '-codec_whitelist', 'pcm_s16le',
     '-f', 's16le', '-ar', String(rate), '-ac', '1',
     '-i', 'pipe:0',
     '-af', `volume=${clampVolume(volume).toFixed(2)}`,
@@ -48,6 +57,8 @@ export function playArgs(volume: number): string[] {
   return [
     ...HEAD,
     '-protocol_whitelist', 'pipe',
+    '-format_whitelist', PLAY_FORMATS,
+    '-codec_whitelist', PLAY_CODECS,
     '-i', 'pipe:0',
     '-map', '0:a:0',          // first audio stream only: no video, subtitles, data, attachments
     '-vn', '-sn', '-dn',
@@ -63,14 +74,19 @@ export function playArgs(volume: number): string[] {
 export type Transcode = {
   /** Ogg Opus bytes. Hand to createAudioResource(…, { inputType: StreamType.OggOpus }). */
   stdout: Readable
-  /** Resolves with ffmpeg's exit; rejects with the first lines of its stderr if it failed. */
+  /** Resolves when ffmpeg exits cleanly OR because we killed it; rejects with its stderr otherwise. */
   done: Promise<void>
+  /** End stdin, SIGTERM, then SIGKILL after KILL_GRACE_MS. Idempotent. */
   kill(): void
 }
 
 /**
  * Spawn ffmpeg and feed it `input` (a Buffer, or a Readable that is piped with backpressure). The input
  * is never a path or URL handed to ffmpeg.
+ *
+ * STDIN ALWAYS ENDS: when the input ends, errors, or is closed — including an input that was already
+ * destroyed before we got it (a download that died while queued). Otherwise ffmpeg waits on stdin forever,
+ * the player waits on ffmpeg forever, and the queue behind it never moves.
  */
 export function transcode(ffmpegPath: string, args: string[], input: Buffer | Readable): Transcode {
   if (!args.includes('pipe:0') || args.indexOf('-protocol_whitelist') < 0 || args.indexOf('-protocol_whitelist') > args.indexOf('-i')) {
@@ -78,18 +94,28 @@ export function transcode(ffmpegPath: string, args: string[], input: Buffer | Re
   }
   const proc = spawn(ffmpegPath, args, { stdio: ['pipe', 'pipe', 'pipe'] })
   let stderr = ''
+  let killed = false
+  let exited = false
   proc.stderr!.on('data', (d: Buffer) => { if (stderr.length < 4000) stderr += d.toString('utf8') })
   // EPIPE on stdin is normal when ffmpeg stops early (`-t`, or the player was stopped): not an error.
   proc.stdin!.on('error', () => {})
+  const endStdin = () => { try { proc.stdin!.end() } catch {} }
   if (Buffer.isBuffer(input)) proc.stdin!.end(input)
   else {
-    input.on('error', () => { try { proc.stdin!.end() } catch {} })
-    input.pipe(proc.stdin!)
+    const r = input as Readable & { errored?: unknown; readableEnded?: boolean }
+    if (r.destroyed || r.readableEnded || r.errored) endStdin()
+    else {
+      input.on('error', endStdin)
+      input.on('close', endStdin)
+      input.pipe(proc.stdin!)
+    }
   }
   const done = new Promise<void>((resolve, reject) => {
-    proc.on('error', e => reject(new Error(`ffmpeg failed to start (${ffmpegPath}): ${e.message}`)))
+    proc.on('error', e => { exited = true; reject(new Error(`ffmpeg failed to start (${ffmpegPath}): ${e.message}`)) })
     proc.on('close', (code, signal) => {
-      if (code === 0 || signal === 'SIGTERM' || signal === 'SIGKILL') resolve()
+      exited = true
+      // ffmpeg exits 255 on SIGTERM: our own kill is an expected end, not an error to log.
+      if (code === 0 || killed) resolve()
       else reject(new Error(`ffmpeg exited ${code ?? signal}: ${stderr.trim().split('\n').slice(0, 3).join(' | ')}`))
     })
   })
@@ -98,6 +124,15 @@ export function transcode(ffmpegPath: string, args: string[], input: Buffer | Re
   return {
     stdout: proc.stdout!,
     done,
-    kill: () => { try { proc.kill('SIGTERM') } catch {} },
+    kill: () => {
+      if (killed || exited) return
+      killed = true
+      // ffmpeg postpones SIGTERM while it is blocked reading an open stdin: end stdin first, then signal,
+      // then make sure.
+      endStdin()
+      try { proc.kill('SIGTERM') } catch {}
+      const t = setTimeout(() => { if (!exited) { try { proc.kill('SIGKILL') } catch {} } }, KILL_GRACE_MS)
+      ;(t as { unref?: () => void }).unref?.()
+    },
   }
 }

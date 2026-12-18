@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { spawnSync } from 'child_process'
-import { OggOpusWriter, oggCrc32, parseOggPages, OGG_FLAGS, buildPage } from './ogg'
+import { OggOpusWriter, oggCrc32, parseOggPages, OGG_FLAGS, buildPage, opusPacketSamples } from './ogg'
 
 // External reference throughout: ffmpeg/ffprobe (the plugin's real transcoder) both produce the input
 // packets and judge the output. A writer checked only against a parser written beside it would agree
@@ -120,5 +120,31 @@ describe('OggOpusWriter', () => {
     const a = w.end()
     expect(w.end().equals(a)).toBe(true)
     expect(() => w.push(refPackets[1]!)).toThrow()
+  })
+})
+
+describe('granule from the TOC byte', () => {
+  test('60 ms packets: the re-wrapped file decodes to the same length as the original', () => {
+    const f60 = join(dir, 'f60.ogg')
+    const r = spawnSync(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2',
+      '-ac', '2', '-ar', '48000', '-c:a', 'libopus', '-frame_duration', '60', '-b:a', '64k', '-y', f60])
+    expect(r.status).toBe(0)
+    const pk = parseOggPages(readFileSync(f60)).flatMap(p => p.packets).slice(2)
+    expect(pk.every(p => opusPacketSamples(p) === 2880)).toBe(true)
+    const w = new OggOpusWriter(5)
+    for (const p of pk) w.push(p)
+    expect(w.durationMs).toBe(pk.length * 60)
+    const out = join(dir, 'f60-rewrapped.ogg')
+    writeFileSync(out, w.end())
+    const secs = (f: string) => spawnSync(FFMPEG, ['-v', 'error', '-i', f, '-f', 's16le', 'pipe:1'], { maxBuffer: 1 << 26 }).stdout.length / 4 / 48000
+    expect(Math.abs(secs(out) - secs(f60))).toBeLessThan(0.07)
+  })
+  test('TOC table: SILK/hybrid/CELT sizes and frame counts', () => {
+    expect(opusPacketSamples(Uint8Array.of(0b11111000))).toBe(960)          // CELT FB 20 ms, 1 frame
+    expect(opusPacketSamples(Uint8Array.of(0b11111001))).toBe(1920)         // 2 frames
+    expect(opusPacketSamples(Uint8Array.of(0b11111011, 3))).toBe(2880)      // code 3, 3 frames
+    expect(opusPacketSamples(Uint8Array.of(0b00011000))).toBe(2880)         // SILK NB 60 ms
+    expect(opusPacketSamples(Uint8Array.of(0b01100000))).toBe(480)          // hybrid SWB 10 ms (config 12)
+    expect(opusPacketSamples(Uint8Array.of())).toBe(960)
   })
 })
