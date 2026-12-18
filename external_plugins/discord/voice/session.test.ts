@@ -1,0 +1,577 @@
+import { test, expect, describe, afterAll } from 'bun:test'
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { join } from 'path'
+import { spawnSync } from 'child_process'
+import { makeHarness, flush, deferred, A, B, C, VC, GUILD, OTHERBOT, FAKE_KEY, type Harness } from './fakes.test-helper'
+import { rejoinDecision } from './runtime'
+import { computeFlags } from './report'
+import { makeDiscordSide } from './adapter'
+import { presenceTurnEvents } from './turns'
+
+const dirs: string[] = []
+function h(env: Record<string, string> = {}): Harness { const x = makeHarness(env); dirs.push(x.dir); return x }
+afterAll(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }) })
+
+/** An utterance of `packets` 20 ms frames from `user`, then silence (the stream ends). */
+async function say(x: Harness, user: string, packets: number, transcript?: string): Promise<void> {
+  if (transcript !== undefined) x.gem.stt.push(transcript)
+  x.lib.conn.talk(user, packets)
+  x.lib.conn.silence(user)
+  await flush()
+}
+
+async function joined(env: Record<string, string> = {}): Promise<Harness> {
+  const x = h(env)
+  const r = await x.rt.callTool('voice_join', { channel_id: VC })
+  expect(r).toContain('notice posted')
+  return x
+}
+
+describe('joining', () => {
+  test('refusals: not enabled, missing permissions, stage, not a voice channel, unknown', async () => {
+    const x = h()
+    x.discord.access = { groups: {}, guilds: {} }
+    await expect(x.rt.callTool('voice_join', { channel_id: VC })).rejects.toThrow('voice is not enabled')
+    x.discord.access = { groups: { [VC]: { requireMention: true, allowFrom: [], voice: { enabled: true } } } }
+    x.discord.missingPerms = ['Connect', 'SendMessages']
+    await expect(x.rt.callTool('voice_join', { channel_id: VC })).rejects.toThrow('missing permissions in <#' + VC + '>: Connect, SendMessages')
+    x.discord.missingPerms = []
+    x.discord.kind = 'stage'
+    await expect(x.rt.callTool('voice_join', { channel_id: VC })).rejects.toThrow('stage channels')
+    x.discord.kind = 'other'
+    await expect(x.rt.callTool('voice_join', { channel_id: VC })).rejects.toThrow('not a voice channel')
+    await expect(x.rt.callTool('voice_join', { channel_id: '123456789012345678' })).rejects.toThrow('not found')
+    expect(x.lib.conns.length).toBe(0)
+  })
+
+  test('the full notice names Google, the 30 days, the conversation history and /voice optout', async () => {
+    const x = await joined()
+    const n = x.discord.posts[0]!.text
+    expect(n).toContain('transcribed (by Google)')
+    expect(n).toContain('30 days')
+    expect(n).toContain('conversation history')
+    expect(n).toContain('/voice optout')
+    expect(n).not.toContain('Audio is recorded')
+    const s = x.kinds('session')[0]!
+    expect(s.notice_posted).toBe(true)
+    expect(s.present).toEqual([A, B])
+  })
+
+  test('qaAudio on: the notice says audio is recorded for 7 days', async () => {
+    const x = h()
+    x.discord.access.groups[VC].voice = { enabled: true, qaAudio: true }
+    await x.rt.callTool('voice_join', { channel_id: VC })
+    expect(x.discord.posts[0]!.text).toContain('Audio is recorded for 7 days')
+  })
+
+  test('deliver:"off" (speak only) uses the speaking-only notice and never subscribes', async () => {
+    const x = h()
+    x.discord.access.groups[VC].voice = { enabled: true, deliver: 'off' }
+    const r = await x.rt.callTool('voice_join', { channel_id: VC })
+    expect(r).toContain('listening: off')
+    expect(x.discord.posts[0]!.text).toContain('it is not listening')
+    x.lib.conn.talk(A, 30)
+    expect(x.lib.conn.subscribeCalls).toEqual([])
+  })
+
+  test('no key file: joins speak-only (and says why), never listens', async () => {
+    const x = h({ DISCORD_VOICE_KEY_FILE: '/nonexistent/key' })
+    const r = await x.rt.callTool('voice_join', { channel_id: VC })
+    expect(r).toContain('not listening: no Gemini key file')
+    expect(x.discord.posts[0]!.text).toContain('not listening')
+    x.lib.conn.talk(A, 30)
+    expect(x.lib.conn.subscribeCalls).toEqual([])
+  })
+
+  test('join failure: retried twice (5 s, 15 s), then a voice_event and an error', async () => {
+    const x = h()
+    x.lib.readyOnJoin = false
+    let out: string | null = null
+    void x.rt.callTool('voice_join', { channel_id: VC }).catch(e => { out = (e as Error).message })
+    for (let i = 0; i < 40 && out === null; i++) await x.clock.advance(1000)
+    expect(out!).toContain('join failed after 3 attempts')
+    expect(x.lib.conns.length).toBe(3)
+    expect(x.lib.conns.every(c => c.destroyed)).toBe(true)
+    expect(x.discord.notifications.some(n => n.meta.voice_event === 'join_failed')).toBe(true)
+    expect(x.discord.posts.length).toBe(0)
+  })
+
+  test('one connection per guild', async () => {
+    const x = await joined()
+    expect(await x.rt.callTool('voice_join', { channel_id: VC })).toContain('already in')
+  })
+})
+
+describe('notice gate (consent)', () => {
+  test('NOTHING is subscribed until the notice has posted', async () => {
+    const x = h()
+    x.discord.postGate = deferred()
+    const joining = x.rt.callTool('voice_join', { channel_id: VC })
+    await flush()
+    // Connected, notice still in flight: people talk.
+    expect(x.lib.conn.status()).toBe('ready')
+    x.lib.conn.talk(A, 40)
+    x.lib.conn.silence(A)
+    expect(x.lib.conn.subscribeCalls).toEqual([])
+    x.discord.postGate.resolve()
+    await joining
+    x.lib.conn.talk(B, 5)
+    expect(x.lib.conn.subscribeCalls).toEqual([B])
+    expect(x.kinds('utterance').length).toBe(0)
+  })
+
+  test('a failed notice post makes the bot leave, and nothing is ever captured', async () => {
+    const x = h()
+    x.discord.failPost = true
+    await expect(x.rt.callTool('voice_join', { channel_id: VC })).rejects.toThrow('could not post the notice')
+    expect(x.lib.conn.destroyed).toBe(true)
+    x.lib.conn.talk(A, 40)
+    expect(x.lib.conn.subscribeCalls).toEqual([])
+    expect(x.rt.sessions.size).toBe(0)
+    expect(x.kinds('utterance').length).toBe(0)
+  })
+
+  test('a late joiner is not subscribed until THEIR notice has posted; it @mentions only them', async () => {
+    const x = await joined()
+    x.discord.present = [A, B, C]
+    x.discord.postGate = deferred()
+    const joinNotice = x.rt.onVoiceStateUpdate(C, null, VC)
+    await flush()
+    x.lib.conn.talk(C, 30)
+    x.lib.conn.silence(C)
+    expect(x.lib.conn.subscribeCalls).not.toContain(C)
+    x.discord.postGate.resolve()
+    await joinNotice
+    const post = x.discord.posts.at(-1)!
+    expect(post.text.startsWith(`<@${C}> heads up`)).toBe(true)
+    expect(post.mentions).toEqual([C])
+    x.lib.conn.talk(C, 5)
+    expect(x.lib.conn.subscribeCalls).toContain(C)
+  })
+
+  test('a late joiner whose notice FAILS is never subscribed', async () => {
+    const x = await joined()
+    x.discord.failPost = true
+    await x.rt.onVoiceStateUpdate(C, null, VC)
+    x.lib.conn.talk(C, 30)
+    expect(x.lib.conn.subscribeCalls).not.toContain(C)
+  })
+})
+
+describe('listening', () => {
+  test('the FIRST packet is captured (subscribe is synchronous in the speaking handler)', async () => {
+    const x = await joined()
+    x.gem.stt.push('tinyclaw hi')
+    x.lib.conn.talk(A, 25)
+    x.lib.conn.silence(A)
+    await flush()
+    const u = x.kinds('utterance')[0]!
+    expect(u.duration_ms).toBe(25 * 20)
+  })
+
+  test('pre-ready packets (DAVE not ready) are dropped, not written', async () => {
+    const x = await joined()
+    x.lib.conn.rr = false
+    x.lib.conn.talk(A, 7)
+    x.lib.conn.rr = true
+    x.lib.conn.talk(A, 30)
+    x.lib.conn.silence(A)
+    await flush()
+    const u = x.kinds('utterance')[0]!
+    expect(u.pre_ready_dropped).toBe(7)
+    expect(u.duration_ms).toBe(30 * 20)
+  })
+
+  test('bots are never subscribed or transcribed', async () => {
+    const x = await joined()
+    x.lib.conn.talk(OTHERBOT, 40)
+    expect(x.lib.conn.subscribeCalls).not.toContain(OTHERBOT)
+    expect(x.gem.sttCalls).toBe(0)
+  })
+
+  test('allowFrom excludes other speakers', async () => {
+    const x = h()
+    x.discord.access.groups[VC].allowFrom = [A]
+    await x.rt.callTool('voice_join', { channel_id: VC })
+    x.lib.conn.talk(B, 40)
+    expect(x.lib.conn.subscribeCalls).toEqual([])
+  })
+
+  test('addressed by name → delivered to Claude with voice:"1" and a v- id; chatter → not_addressed, not delivered', async () => {
+    const x = await joined()
+    await say(x, A, 50, 'tinyclaw what time is it')
+    await say(x, B, 50, 'did you see the game')
+    await x.clock.advance(2000)
+    const delivered = x.discord.notifications.filter(n => !n.meta.voice_event)
+    expect(delivered.length).toBe(1)
+    expect(delivered[0]!.content).toBe('tinyclaw what time is it')
+    expect(delivered[0]!.meta.voice).toBe('1')
+    expect(delivered[0]!.meta.chat_id).toBe(VC)
+    expect(delivered[0]!.meta.user_id).toBe(A)
+    expect(delivered[0]!.meta.message_id).toMatch(new RegExp(`^v-${VC}-[0-9a-f]+-\\d+$`))
+    const outs = x.kinds('outcome').map(o => o.outcome)
+    expect(outs.sort()).toEqual(['delivered', 'not_addressed'])
+  })
+
+  test('the delivery record is written BEFORE the notification is sent', async () => {
+    const x = await joined()
+    let seenAtSend: unknown[] = []
+    x.discord.onNotify = (_c, meta) => { seenAtSend = x.kinds('delivery').map(d => d.delivery_id).filter(id => id === meta.message_id) }
+    await say(x, A, 50, 'tinyclaw ping')
+    await x.clock.advance(2000)
+    expect(seenAtSend.length).toBe(1)
+    const d = x.kinds('delivery')[0]!
+    expect(d.quota_alarm).toBe(false)
+    expect(d.logged_out).toBe(false)
+    expect('turn_running' in d).toBe(true)
+  })
+
+  test('short (< 0.4 s) is dropped before STT; exactly one utterance + one outcome per closed utterance', async () => {
+    const x = await joined()
+    await say(x, A, 10)                              // 200 ms
+    await say(x, A, 50, '')                          // empty transcript → noise
+    await say(x, B, 50, 'Thank you.')                // hallucination
+    await say(x, A, 50, 'tinyclaw one')
+    await x.clock.advance(1000)
+    await say(x, A, 40, 'and two')                   // merged if within 1.2 s… this one is 1 s later
+    await x.clock.advance(5000)
+    const utts = x.kinds('utterance'), outs = x.kinds('outcome'), trs = x.kinds('transcript')
+    expect(utts.length).toBe(5)
+    for (const u of utts) expect(outs.filter(o => o.id === u.id).length).toBe(1)
+    expect(outs.find(o => o.id === utts[0]!.id)!.outcome).toBe('dropped:short')
+    expect(trs.find(t => t.id === utts[0]!.id)).toBeUndefined()    // no STT for a short one
+    expect(x.gem.sttCalls).toBe(4)
+    expect(outs.map(o => o.outcome)).toContain('dropped:noise')
+    expect(outs.map(o => o.outcome)).toContain('dropped:hallucination')
+    expect(computeFlags(x.qa(), { since: 0, now: x.clock.now() + 1 }).invariant).toEqual([])
+  })
+
+  test('the daily cap pauses listening: no subscription, dropped:cap recorded, one voice_event', async () => {
+    const x = await joined({ DISCORD_VOICE_DAILY_MINUTES: '0' })
+    x.lib.conn.talk(A, 40)
+    x.lib.conn.silence(A)
+    await x.clock.advance(1000)
+    x.lib.conn.talk(B, 40)
+    x.lib.conn.silence(B)
+    await x.clock.advance(1000)
+    expect(x.lib.conn.subscribeCalls).toEqual([])
+    expect(x.kinds('outcome').map(o => o.outcome)).toEqual(['dropped:cap', 'dropped:cap'])
+    expect(x.discord.notifications.filter(n => n.meta.voice_event === 'daily_cap').length).toBe(1)
+    expect(x.gem.sttCalls).toBe(0)
+  })
+
+  test('dunked channel: named speech dropped as dunked unless allow_mentions', async () => {
+    const x = await joined()
+    x.discord.dunkEntry = { until: null }
+    await say(x, A, 50, 'tinyclaw hello')
+    await x.clock.advance(2000)
+    expect(x.kinds('outcome')[0]!.outcome).toBe('dunked')
+    x.discord.dunkEntry = { until: null, allow_mentions: true }
+    await x.clock.advance(3000)
+    await say(x, A, 50, 'tinyclaw hello again')
+    await x.clock.advance(2000)
+    expect(x.kinds('outcome')[1]!.outcome).toBe('delivered')
+  })
+
+  test('STT errors: dropped:stt_error, and a voice_event after 3 in a row', async () => {
+    const x = await joined()
+    for (let i = 0; i < 3; i++) {
+      x.gem.stt.push(() => Promise.reject(new Error('upstream 503')))
+      await say(x, A, 30)
+      await x.clock.advance(1500)
+    }
+    expect(x.kinds('outcome').map(o => o.outcome)).toEqual(['dropped:stt_error', 'dropped:stt_error', 'dropped:stt_error'])
+    expect(x.discord.notifications.filter(n => n.meta.voice_event === 'stt_failing').length).toBe(1)
+    // The fake key never reaches a URL, a QA record or a log line.
+    expect(x.gem.urls.some(u => u.includes(FAKE_KEY))).toBe(false)
+    expect(readFileSync(x.rt.qa.file, 'utf8')).not.toContain(FAKE_KEY)
+    expect(x.logs.join('\n')).not.toContain(FAKE_KEY)
+  })
+})
+
+describe('opt-out', () => {
+  test('an opted-out speaker is never subscribed and never sent to STT: only an optout record (no words)', async () => {
+    const x = await joined()
+    x.rt.slash(A, 'optout', GUILD)
+    x.lib.conn.talk(A, 40)
+    x.lib.conn.silence(A)
+    await x.clock.advance(1000)
+    expect(x.lib.conn.subscribeCalls).toEqual([])
+    expect(x.gem.sttCalls).toBe(0)
+    const oo = x.kinds('optout')
+    expect(oo.length).toBe(1)
+    expect(Object.keys(oo[0]!).sort()).toEqual(['channel', 'duration_ms', 'kind', 'start', 'ts', 'user_id'])
+    expect(x.kinds('utterance').length).toBe(0)
+  })
+
+  test('mid-utterance opt-out destroys the open stream at once; the utterance never reaches STT', async () => {
+    const x = await joined()
+    x.lib.conn.talk(A, 30)
+    const stream = x.lib.conn.subs.get(A)!
+    x.rt.optout(A)
+    expect(stream.destroyed).toBe(true)
+    await flush()
+    expect(x.gem.sttCalls).toBe(0)
+    expect(x.kinds('outcome').map(o => o.outcome)).toEqual(['dropped:optout_midway'])
+    expect(x.kinds('transcript').length).toBe(0)
+  })
+
+  test('queued STT for them is dropped; an in-flight result that returns later is ignored (no transcript)', async () => {
+    const x = await joined()
+    // Fill the 3 STT slots with held calls (B), so A's utterances queue behind them.
+    const holds = [deferred(), deferred(), deferred(), deferred()]
+    const holdText = (i: number) => async () => { await holds[i]!.promise; return i === 3 ? 'tinyclaw secret plans' : 'bob talking' }
+    x.gem.stt.push(holdText(3))                       // A's first: in flight
+    await say(x, A, 30)
+    x.gem.stt.push(holdText(0), holdText(1))
+    await say(x, B, 30); await say(x, B, 30)          // slots full now
+    await say(x, A, 30)                               // A's second: QUEUED
+    expect(x.gem.sttCalls).toBe(3)
+    x.rt.optout(A)
+    for (const d of holds) d.resolve()
+    await flush(); await x.clock.advance(3000)
+    expect(x.gem.sttCalls).toBe(3)                    // the queued one never called STT
+    const aIds = x.kinds('utterance').filter(u => u.user_id === A).map(u => u.id)
+    for (const id of aIds) expect(x.kinds('outcome').find(o => o.id === id)!.outcome).toBe('dropped:optout_midway')
+    expect(x.kinds('transcript').filter(t => aIds.includes(t.id))).toEqual([])
+    expect(readFileSync(x.rt.qa.file, 'utf8')).not.toContain('secret plans')
+  })
+
+  test('/voice forget removes exactly that user\'s records; optin; status; opt-out persists across a restart', async () => {
+    const x = await joined()
+    await say(x, A, 50, 'tinyclaw hi')
+    await say(x, B, 50, 'unrelated')
+    await x.clock.advance(3000)
+    const before = x.qa().length
+    const aRecords = x.qa().filter(r => r.user_id === A || x.kinds('utterance').some(u => u.user_id === A && u.id === r.id) || (r.kind === 'delivery'))
+    const msg = x.rt.slash(A, 'forget', GUILD)
+    expect(msg).toContain(`deleted ${aRecords.length} QA records`)
+    expect(msg).toContain('Claude session history')
+    expect(x.qa().length).toBe(before - aRecords.length)
+    expect(x.qa().some(r => r.user_id === B)).toBe(true)
+    expect(x.rt.slash(A, 'optin', GUILD)).toContain("weren't opted out")
+    x.rt.slash(B, 'optout', GUILD)
+    expect(x.rt.slash(B, 'status', GUILD)).toContain('OPTED OUT')
+    expect(JSON.parse(readFileSync(join(x.config.qaDir, 'optouts.json'), 'utf8'))).toEqual([B])
+  })
+})
+
+describe('speaking, linking, barge-in', () => {
+  test('voice_speak: mirrored, linked explicitly via in_reply_to, playback recorded, follow-up window opens', async () => {
+    const x = await joined()
+    await say(x, A, 50, 'tinyclaw what time is it')
+    await x.clock.advance(2000)
+    const vid = x.discord.notifications[0]!.meta.message_id!
+    const r = await x.rt.callTool('voice_speak', { text: 'four pm.', in_reply_to: vid, to_user_id: A })
+    expect(r).toContain('queued 1 chunk')
+    expect(r).toContain('mirrored')
+    expect(x.discord.posts.at(-1)!.text).toBe('🔊 four pm.')
+    await flush()
+    x.lib.player.startPlaying()
+    x.lib.player.finishPlaying(1200)
+    await flush()
+    const resp = x.kinds('response')[0]!
+    expect(resp.linked).toBe('explicit')
+    expect(resp.in_reply_to).toBe(vid)
+    const pb = x.kinds('playback')[0]!
+    expect(pb.played_ms).toBe(1200)
+    expect(pb.interrupted_by).toBeNull()
+    // Follow-up: A, without the name, inside 30 s → delivered. B → not. (Past the 3 s rate cap first.)
+    await x.clock.advance(3000)
+    await say(x, A, 50, 'and tomorrow?')
+    await say(x, B, 50, 'and me?')
+    await x.clock.advance(4000)
+    expect(x.kinds('outcome').slice(-2).map(o => o.outcome).sort()).toEqual(['delivered', 'not_addressed'])
+  })
+
+  test('a reply into the voice channel without reply_to is linked INFERRED to the oldest unanswered delivery', async () => {
+    const x = await joined()
+    await say(x, A, 50, 'tinyclaw one')
+    await x.clock.advance(3500)
+    await say(x, B, 50, 'tinyclaw two')
+    await x.clock.advance(3500)
+    const [d1] = x.discord.notifications.map(n => n.meta.message_id)
+    x.rt.noteReply({ tool: 'reply', chatId: VC, text: 'answer', voiceReplyTo: null })
+    const r = x.kinds('response')[0]!
+    expect(r.linked).toBe('inferred')
+    expect(r.in_reply_to).toBe(d1)
+  })
+
+  test('TTS failure: the text is posted instead and the error returned', async () => {
+    const x = h()
+    x.discord.access.groups[VC].voice = { enabled: true, mirror: false }
+    await x.rt.callTool('voice_join', { channel_id: VC })
+    x.gem.ttsFail = true
+    await expect(x.rt.callTool('voice_speak', { text: 'hello there' })).rejects.toThrow('posted the text in the channel instead')
+    expect(x.discord.posts.at(-1)!.text).toBe('hello there')
+  })
+
+  test('barge-in: only the person being answered, after 0.4 s, stops TTS and drops its remaining chunks', async () => {
+    const x = await joined()
+    const long = 'First sentence is here. ' + 'Then a lot more words follow in this second part of the answer, which is long. '.repeat(4)
+    await x.rt.callTool('voice_speak', { text: long, to_user_id: A })
+    await flush()
+    x.lib.player.startPlaying()
+    x.lib.conn.talk(B, 30)                       // someone else: no effect
+    expect(x.lib.player.stops).toBe(0)
+    x.lib.conn.talk(A, 19)                       // 0.38 s: not yet
+    expect(x.lib.player.stops).toBe(0)
+    x.lib.conn.packet(A)                         // 0.40 s
+    expect(x.lib.player.stops).toBe(1)
+    await flush()
+    const pb = x.kinds('playback')[0]!
+    expect(pb.interrupted_by).toBe(A)
+    expect(x.rt.status()).toContain('queued: 0')
+  })
+
+  test('barge-in on music pauses, and resumes after 1.5 s of their silence', async () => {
+    const x = await joined()
+    const wav = join(x.config.mediaRoots[0]!, 'song.wav')
+    spawnSync(x.config.ffmpegPath, ['-v', 'error', '-f', 'lavfi', '-i', 'sine=duration=1', '-y', wav])
+    x.lib.conn.talk(A, 0)
+    await say(x, A, 50, 'tinyclaw play a song')
+    await x.clock.advance(2000)
+    await x.rt.callTool('voice_play', { path: wav, in_reply_to: x.discord.notifications[0]!.meta.message_id })
+    await flush()
+    x.lib.player.startPlaying()
+    x.lib.conn.talk(A, 20)
+    expect(x.lib.player.pauses).toBe(1)
+    x.lib.conn.silence(A, false)
+    await x.clock.advance(1499)
+    expect(x.lib.player.unpauses).toBe(0)
+    await x.clock.advance(2)
+    expect(x.lib.player.unpauses).toBe(1)
+  })
+
+  test('voice_play path guard: outside the media roots or in the state dir is refused before anything plays', async () => {
+    const x = await joined()
+    const outside = join(x.dir, 'outside.wav')
+    writeFileSync(outside, 'x')
+    await expect(x.rt.callTool('voice_play', { path: outside })).rejects.toThrow('outside the voice media roots')
+    await expect(x.rt.callTool('voice_play', { url: 'http://example.com/a.mp3' })).rejects.toThrow('only https')
+    await expect(x.rt.callTool('voice_play', { path: outside, url: 'https://x' })).rejects.toThrow('exactly one')
+    expect(x.lib.player.plays.length).toBe(0)
+  })
+
+  test('voice_stop clears the queue; interrupt:true replaces what is playing', async () => {
+    const x = await joined()
+    await x.rt.callTool('voice_speak', { text: 'one.' })
+    await x.rt.callTool('voice_speak', { text: 'two.' })
+    await flush()
+    x.lib.player.startPlaying()
+    const r = await x.rt.callTool('voice_stop', {})
+    expect(r).toBe('stopped; cleared 1')
+    expect(x.lib.player.stops).toBe(1)
+    await flush()
+    expect(x.kinds('playback').map(p => p.interrupted_by)).toEqual(['voice_stop', 'voice_stop'])
+    // interrupt:true: the new answer replaces whatever is playing.
+    await x.rt.callTool('voice_speak', { text: 'three.' })
+    await flush()
+    x.lib.player.startPlaying()
+    await x.rt.callTool('voice_speak', { text: 'four.', interrupt: true })
+    await flush()
+    expect(x.lib.player.stops).toBe(2)
+    expect(x.kinds('playback').at(-1)!.interrupted_by).toBe('interrupt')
+    expect(x.rt.status()).toContain('playing: tts: tts 1/1')
+  })
+})
+
+describe('auto-leave and restart', () => {
+  test('alone for 2 minutes → leaves, with a voice_event', async () => {
+    const x = await joined()
+    x.discord.present = []
+    await x.clock.advance(2 * 60_000 + 20_000)
+    expect(x.rt.sessions.size).toBe(0)
+    expect(x.lib.conn.destroyed).toBe(true)
+    const ev = x.discord.notifications.find(n => n.meta.voice_event === 'left')!
+    expect(ev.content).toContain('nobody else')
+  })
+
+  test('access revoked → leaves at the next tick', async () => {
+    const x = await joined()
+    x.discord.access = { groups: {}, guilds: {} }
+    await x.clock.advance(10_001)
+    expect(x.rt.sessions.size).toBe(0)
+    expect(x.kinds('session').some(r => r.reason === 'access_revoked')).toBe(true)
+  })
+
+  test('30 min idle → leaves', async () => {
+    const x = await joined()
+    await x.clock.advance(30 * 60_000 + 10_000)
+    expect(x.kinds('session').some(r => r.reason === 'idle')).toBe(true)
+  })
+
+  test('rejoin rule: < 10 min old AND no attempt in 30 min', () => {
+    const now = 10_000_000
+    expect(rejoinDecision({ channel_id: VC, joined_at: 0, alive_at: now - 60_000 }, null, now)).toBe('rejoin')
+    expect(rejoinDecision({ channel_id: VC, joined_at: 0, alive_at: now - 10 * 60_000 }, null, now)).toBe('stale')
+    expect(rejoinDecision({ channel_id: VC, joined_at: 0, alive_at: now - 60_000 }, now - 29 * 60_000, now)).toBe('cooldown')
+    expect(rejoinDecision({ channel_id: VC, joined_at: 0, alive_at: now - 60_000 }, now - 31 * 60_000, now)).toBe('rejoin')
+  })
+
+  test('on restart the rejoin marker is on disk BEFORE the join is attempted', async () => {
+    const x = h()
+    const stateFile = join(x.dir, 'state', 'voice.json')
+    await x.rt.callTool('voice_join', { channel_id: VC })
+    expect(JSON.parse(readFileSync(stateFile, 'utf8')).connections[GUILD].channel_id).toBe(VC)
+    await x.rt.shutdown()
+    expect(JSON.parse(readFileSync(stateFile, 'utf8')).connections[GUILD]).toBeDefined()   // kept for the rejoin
+    const y = makeHarness({ DISCORD_VOICE_QA_DIR: x.config.qaDir })
+    dirs.push(y.dir)
+    ;(y.rt as any).stateFile = stateFile
+    ;(y.rt as any).deps.stateDir = join(x.dir, 'state')
+    let markerAtJoin: unknown = 'unset'
+    const origJoin = y.lib.join.bind(y.lib)
+    y.lib.join = () => { markerAtJoin = JSON.parse(readFileSync(stateFile, 'utf8')).rejoin_attempted_at; return origJoin() }
+    await y.rt.onReady()
+    expect(typeof markerAtJoin).toBe('number')
+    expect(y.discord.notifications.some(n => n.meta.voice_event === 'rejoined')).toBe(true)
+    // A second restart inside 30 min stays out.
+    await y.rt.shutdown()
+    const z = makeHarness({ DISCORD_VOICE_QA_DIR: x.config.qaDir })
+    dirs.push(z.dir)
+    ;(z.rt as any).stateFile = stateFile
+    await z.rt.onReady()
+    expect(z.lib.conns.length).toBe(0)
+    expect(z.discord.notifications.some(n => n.meta.voice_event === 'not_rejoined')).toBe(true)
+  })
+})
+
+describe('adapter: presence from voice states (uncached members)', () => {
+  test('a voice state with no cached member still counts as present; bot-ness comes from users.fetch', async () => {
+    const vs = (id: string, ch: string, member: unknown) => [id, { id, channelId: ch, member }]
+    const fetched: string[] = []
+    const client: any = {
+      user: { id: 'BOT', username: 'tinyclaw', globalName: null },
+      guilds: { cache: new Map([[GUILD, { voiceStates: { cache: new Map([vs(A, VC, null), vs(B, VC, { user: { bot: false } }), vs(C, 'elsewhere', null)] as any) } }]]) },
+      users: { cache: new Map(), fetch: async (id: string) => { fetched.push(id); return { id, bot: id === A } } },
+    }
+    const side = makeDiscordSide(client, {} as any)
+    expect(side.presentUserIds(GUILD, VC)).toEqual([A, B])
+    expect(side.isBotCached(B)).toBe(false)
+    expect(side.isBotCached(A)).toBeUndefined()
+    expect(await side.isBot(A)).toBe(true)
+    expect(fetched).toEqual([A])
+    expect(side.isBotCached(A)).toBe(true)
+  })
+})
+
+describe('turn observer', () => {
+  test('replace = UserPromptSubmit, appended idle = Stop, both in one poll for a short turn', () => {
+    const w = '🐾 working…\n', r = '📖 reading…\n', idle = '💤 idle…\n'
+    expect(presenceTurnEvents(null, w)).toEqual([])
+    expect(presenceTurnEvents(w + idle, w)).toEqual(['UserPromptSubmit'])
+    expect(presenceTurnEvents(w, w + r)).toEqual([])
+    expect(presenceTurnEvents(w + r, w + r + idle)).toEqual(['Stop'])
+    expect(presenceTurnEvents(w + r + idle, w + idle)).toEqual(['UserPromptSubmit', 'Stop'])
+    expect(presenceTurnEvents(w, null)).toEqual([])
+  })
+})
+
+test('QA dir inside a git work tree: the runtime refuses to start', () => {
+  const x = h()
+  const repo = join(x.dir, 'repo')
+  require('fs').mkdirSync(join(repo, '.git'), { recursive: true })
+  expect(() => makeHarness({ DISCORD_VOICE_QA_DIR: join(repo, 'qa') })).toThrow('git work tree')
+  expect(existsSync(join(repo, 'qa'))).toBe(false)
+})

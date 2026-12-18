@@ -1,0 +1,101 @@
+/**
+ * The narrow interfaces between the voice logic and the outside world.
+ *
+ * VoiceLib / VConn / VPlayer: the subset of @discordjs/voice the session uses, wrapped by adapter.ts.
+ * DiscordSide: what the session needs from discord.js and from server.ts (post a message, notify Claude,
+ * read access and dunk state). Both are injected, so session.ts and runtime.ts run under test against
+ * fakes, and so a later move to a sidecar process (plan §2.1) replaces adapter.ts, not the logic.
+ */
+
+import type { Readable } from 'stream'
+import type { GroupPolicyLike } from '../lib'
+import type { DunkLike } from './access'
+
+export type ConnStatus = 'signalling' | 'connecting' | 'ready' | 'disconnected' | 'destroyed'
+
+/** A per-user receive stream: emits Opus packets ('data'), then 'end'/'close'; 'error' on a decrypt failure that destroyed it. */
+export interface VReceiveStream {
+  on(ev: 'data', cb: (pkt: Buffer) => void): unknown
+  on(ev: 'error', cb: (e: Error) => void): unknown
+  once(ev: 'end' | 'close', cb: () => void): unknown
+  destroy(): void
+}
+
+export interface VConn {
+  status(): ConnStatus
+  onStatus(cb: (to: ConnStatus, from: ConnStatus) => void): void
+  onError(cb: (e: Error) => void): void
+  /** The library emits 'start' synchronously before it routes the same packet: subscribe INSIDE this callback. */
+  onSpeakingStart(cb: (userId: string) => void): void
+  onSpeakingEnd(cb: (userId: string) => void): void
+  /** Subscribe to one user, ending after `silenceMs` of silence. Returns the existing stream if one is open. */
+  subscribe(userId: string, silenceMs: number): VReceiveStream
+  /** True when received packets are decrypted end to end (transport ready AND the DAVE session ready). */
+  receiveReady(): boolean
+  attachPlayer(p: VPlayer): void
+  destroy(): void
+}
+
+export interface VResource {
+  /** Milliseconds of this resource played so far. */
+  playbackMs(): number
+}
+
+export interface VPlayer {
+  /** Play an Ogg Opus byte stream. */
+  play(ogg: Readable): VResource
+  stop(): void
+  pause(): void
+  unpause(): void
+  status(): 'idle' | 'buffering' | 'playing' | 'paused' | 'autopaused'
+  onPlaying(cb: () => void): void
+  onIdle(cb: () => void): void
+  onError(cb: (e: Error) => void): void
+}
+
+export interface VoiceLib {
+  join(opts: { guildId: string; channelId: string; adapterCreator: unknown }): VConn
+  createPlayer(): VPlayer
+  /** Resolves true once `conn` is in one of `statuses`, false after `ms`. */
+  waitStatus(conn: VConn, statuses: ConnStatus[], ms: number): Promise<boolean>
+}
+
+export type VoiceChannelInfo = {
+  id: string
+  guildId: string
+  name: string
+  kind: 'voice' | 'stage' | 'other'
+  adapterCreator: unknown
+  /** Permission names the bot lacks there, of ViewChannel / Connect / Speak / SendMessages. */
+  missingPerms: string[]
+}
+
+export type AccessLike = {
+  groups?: Record<string, GroupPolicyLike> | null
+  guilds?: Record<string, GroupPolicyLike> | null
+}
+
+export type Health = { quota_alarm: boolean; logged_out: boolean }
+
+export interface DiscordSide {
+  botUserId(): string
+  botNames(): { username: string; displayName: string | null }
+  voiceChannel(channelId: string): Promise<VoiceChannelInfo | null>
+  /** User ids with a voice state in that channel (from guild.voiceStates, not the member cache). */
+  presentUserIds(guildId: string, channelId: string): string[]
+  /** Bot-ness, from cache or users.fetch. undefined = not known yet (cacheOnly). */
+  isBot(userId: string): Promise<boolean>
+  isBotCached(userId: string): boolean | undefined
+  username(userId: string): string
+  /** Post into the voice channel's text chat (or any allowed channel); only `mentionIds` may ping. Logged with voice:true. */
+  postText(channelId: string, text: string, mentionIds?: string[]): Promise<string>
+  /** Deliver a channel notification to Claude. Resolves false if it could not be handed over. */
+  notify(content: string, meta: Record<string, string>): Promise<boolean>
+  dmOwner(text: string): Promise<boolean>
+  ownerId(): string | null
+  dunk(channelId: string): DunkLike
+  loadAccess(): AccessLike
+  health(): Health
+  /** server.ts assertSendable: refuses the channel state dir. */
+  assertSendable(path: string): void
+}

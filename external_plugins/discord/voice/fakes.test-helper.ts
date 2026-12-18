@@ -1,0 +1,256 @@
+/**
+ * Test doubles for the voice session/runtime: a fake @discordjs/voice (connection, receiver, player), a fake
+ * Discord side, a mocked Gemini fetch and a manual clock. The fake receiver reproduces the one library
+ * behaviour the design depends on: for each packet, speaking 'start' is emitted SYNCHRONOUSLY and the
+ * subscription for that same packet is looked up immediately after, so a handler that subscribes late
+ * loses the packet.
+ */
+
+import { EventEmitter } from 'events'
+import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from 'fs'
+import { tmpdir } from 'os'
+import { join } from 'path'
+import type { Readable } from 'stream'
+import { VoiceRuntime } from './runtime'
+import { loadVoiceConfig, type VoiceConfig } from './config'
+import type { FetchLike } from './gemini'
+import type { ConnStatus, DiscordSide, VConn, VoiceLib, VPlayer, VReceiveStream } from './types'
+import type { QaRecord } from './qa'
+
+export const GUILD = '900000000000000001'
+export const VC = '900000000000000002'
+export const BOT = '900000000000000099'
+export const A = '100000000000000001'
+export const B = '100000000000000002'
+export const C = '100000000000000003'
+export const OTHERBOT = '100000000000000009'
+export const FAKE_KEY = 'AIzaFAKE-voice-test-key-9876543210'
+
+export class FakeClock {
+  t = Date.parse('2026-12-18T15:00:00Z')
+  private q: Array<{ at: number; fn: () => void; id: number; every?: number }> = []
+  private id = 0
+  now = () => this.t
+  setTimer = (fn: () => void, ms: number) => { const id = ++this.id; this.q.push({ at: this.t + ms, fn, id }); return id }
+  clearTimer = (h: unknown) => { this.q = this.q.filter(x => x.id !== h) }
+  setRepeat = (fn: () => void, ms: number) => { const id = ++this.id; this.q.push({ at: this.t + ms, fn, id, every: ms }); return id }
+  clearRepeat = (h: unknown) => { this.q = this.q.filter(x => x.id !== h) }
+  sleep = (ms: number) => new Promise<void>(r => { this.setTimer(r, ms) })
+  async advance(ms: number): Promise<void> {
+    const until = this.t + ms
+    for (;;) {
+      this.q.sort((a, b) => a.at - b.at)
+      const next = this.q[0]
+      if (!next || next.at > until) break
+      this.t = next.at
+      if (next.every) next.at += next.every
+      else this.q.shift()
+      next.fn()
+      await flush()
+    }
+    this.t = until
+    await flush()
+  }
+}
+
+export async function flush(): Promise<void> {
+  for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r))
+}
+
+export class FakeStream extends EventEmitter implements VReceiveStream {
+  destroyed = false
+  destroy(): void { if (this.destroyed) return; this.destroyed = true; this.emit('close') }
+  finish(): void { if (this.destroyed) return; this.emit('end'); this.destroy() }
+}
+
+export class FakeConn implements VConn {
+  st: ConnStatus = 'signalling'
+  rr = true
+  destroyed = false
+  subscribeCalls: string[] = []
+  subs = new Map<string, FakeStream>()
+  private speakingUsers = new Set<string>()
+  private statusCbs: Array<(to: ConnStatus, from: ConnStatus) => void> = []
+  private startCbs: Array<(u: string) => void> = []
+  private endCbs: Array<(u: string) => void> = []
+  status() { return this.st }
+  onStatus(cb: (to: ConnStatus, from: ConnStatus) => void) { this.statusCbs.push(cb) }
+  onError() {}
+  onSpeakingStart(cb: (u: string) => void) { this.startCbs.push(cb) }
+  onSpeakingEnd(cb: (u: string) => void) { this.endCbs.push(cb) }
+  subscribe(userId: string, _silenceMs: number): VReceiveStream {
+    this.subscribeCalls.push(userId)
+    const ex = this.subs.get(userId)
+    if (ex && !ex.destroyed) return ex
+    const s = new FakeStream()
+    s.once('close', () => { if (this.subs.get(userId) === s) this.subs.delete(userId) })
+    this.subs.set(userId, s)
+    return s
+  }
+  receiveReady() { return this.rr }
+  attachPlayer() {}
+  destroy() { this.destroyed = true; this.setStatus('destroyed') }
+  setStatus(s: ConnStatus) { const from = this.st; this.st = s; for (const cb of this.statusCbs) cb(s, from) }
+  /** One received packet, exactly as the library orders it: speaking 'start' (sync), then the subscription lookup. */
+  packet(userId: string, pkt: Buffer = Buffer.from([0xfc, 0xff, 0xfe, 1, 2, 3])): void {
+    if (!this.speakingUsers.has(userId)) { this.speakingUsers.add(userId); for (const cb of this.startCbs) cb(userId) }
+    const s = this.subs.get(userId)
+    if (s && !s.destroyed) s.emit('data', pkt)
+  }
+  /** Speaking stops: the speaking map's 'end', then (as AfterSilence would) the stream ends. */
+  silence(userId: string, endStream = true): void {
+    this.speakingUsers.delete(userId)
+    for (const cb of this.endCbs) cb(userId)
+    if (endStream) this.subs.get(userId)?.finish()
+  }
+  talk(userId: string, packets: number): void { for (let i = 0; i < packets; i++) this.packet(userId) }
+}
+
+export class FakePlayer implements VPlayer {
+  st: ReturnType<VPlayer['status']> = 'idle'
+  plays: Readable[] = []
+  stops = 0; pauses = 0; unpauses = 0
+  played = 0
+  private playingCbs: Array<() => void> = []
+  private idleCbs: Array<() => void> = []
+  play(ogg: Readable) { this.plays.push(ogg); ogg.resume(); this.st = 'buffering'; return { playbackMs: () => this.played } }
+  stop() { this.stops++; if (this.st !== 'idle') { this.st = 'idle'; for (const cb of this.idleCbs) cb() } }
+  pause() { this.pauses++; this.st = 'paused' }
+  unpause() { this.unpauses++; this.st = 'playing' }
+  status() { return this.st }
+  onPlaying(cb: () => void) { this.playingCbs.push(cb) }
+  onIdle(cb: () => void) { this.idleCbs.push(cb) }
+  onError() {}
+  startPlaying() { this.st = 'playing'; for (const cb of this.playingCbs) cb() }
+  finishPlaying(ms = 1000) { this.played = ms; this.st = 'idle'; for (const cb of this.idleCbs) cb() }
+}
+
+export class FakeLib implements VoiceLib {
+  conns: FakeConn[] = []
+  players: FakePlayer[] = []
+  readyOnJoin = true
+  join(): VConn {
+    const c = new FakeConn()
+    this.conns.push(c)
+    if (this.readyOnJoin) c.st = 'ready'
+    return c
+  }
+  createPlayer(): VPlayer { const p = new FakePlayer(); this.players.push(p); return p }
+  async waitStatus(conn: VConn, statuses: ConnStatus[]): Promise<boolean> { return statuses.includes(conn.status()) }
+  get conn(): FakeConn { return this.conns[this.conns.length - 1]! }
+  get player(): FakePlayer { return this.players[this.players.length - 1]! }
+}
+
+type Deferred = { promise: Promise<void>; resolve(): void; reject(e: Error): void }
+export function deferred(): Deferred {
+  let resolve!: () => void, reject!: (e: Error) => void
+  const promise = new Promise<void>((a, b) => { resolve = a; reject = b })
+  return { promise, resolve, reject }
+}
+
+export class FakeDiscord implements DiscordSide {
+  posts: Array<{ ch: string; text: string; mentions: string[] }> = []
+  notifications: Array<{ content: string; meta: Record<string, string> }> = []
+  dms: string[] = []
+  present: string[] = [A, B]
+  bots = new Map<string, boolean>([[A, false], [B, false], [C, false], [OTHERBOT, true], [BOT, true]])
+  postGate: Deferred | null = null
+  failPost = false
+  access: any = { groups: { [VC]: { requireMention: true, allowFrom: [], voice: { enabled: true } } }, guilds: {} }
+  dunkEntry: any = null
+  onNotify: ((content: string, meta: Record<string, string>) => void) | null = null
+  missingPerms: string[] = []
+  kind: 'voice' | 'stage' | 'other' = 'voice'
+  botUserId() { return BOT }
+  botNames() { return { username: 'tinyclaw', displayName: null } }
+  async voiceChannel(id: string) { return id === VC ? { id, guildId: GUILD, name: 'General', kind: this.kind, adapterCreator: {}, missingPerms: this.missingPerms } : null }
+  presentUserIds() { return [BOT, ...this.present] }
+  async isBot(u: string) { return this.bots.get(u) ?? false }
+  isBotCached(u: string) { return this.bots.get(u) }
+  username(u: string) { return ({ [A]: 'alice', [B]: 'bob', [C]: 'carol' } as Record<string, string>)[u] ?? u }
+  async postText(ch: string, text: string, mentions: string[] = []) {
+    if (this.postGate) await this.postGate.promise
+    if (this.failPost) throw new Error('Missing Permissions')
+    this.posts.push({ ch, text, mentions })
+    return `m${this.posts.length}`
+  }
+  async notify(content: string, meta: Record<string, string>) { this.onNotify?.(content, meta); this.notifications.push({ content, meta }); return true }
+  async dmOwner(text: string) { this.dms.push(text); return true }
+  ownerId() { return A }
+  dunk() { return this.dunkEntry }
+  loadAccess() { return this.access }
+  health() { return { quota_alarm: false, logged_out: false } }
+  assertSendable(p: string) { if (p.includes('/state/')) throw new Error(`refusing to send channel state: ${p}`) }
+}
+
+export type GeminiMock = {
+  fetch: FetchLike
+  sttCalls: number
+  ttsCalls: number
+  /** Queue of transcripts returned in order; a function lets a test hold a call open. */
+  stt: Array<string | (() => Promise<string>)>
+  ttsFail: boolean
+  urls: string[]
+  headers: Array<Record<string, string>>
+}
+
+export function geminiMock(): GeminiMock {
+  const pcm = Buffer.alloc(24000 * 2 / 5)  // 200 ms of silence
+  const m: GeminiMock = {
+    sttCalls: 0, ttsCalls: 0, stt: [], ttsFail: false, urls: [], headers: [],
+    fetch: async (url, init) => {
+      m.urls.push(url); m.headers.push(init.headers)
+      const body = JSON.parse(init.body)
+      if (body.generationConfig?.responseModalities) {
+        m.ttsCalls++
+        if (m.ttsFail) return { ok: false, status: 500, text: async () => 'tts down' }
+        return { ok: true, status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ inlineData: { mimeType: 'audio/L16;codec=pcm;rate=24000', data: pcm.toString('base64') } }] } }] }) }
+      }
+      m.sttCalls++
+      const next = m.stt.shift() ?? ''
+      const text = typeof next === 'function' ? await next() : next
+      return { ok: true, status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text }] } }] }) }
+    },
+  }
+  return m
+}
+
+export type Harness = {
+  rt: VoiceRuntime
+  lib: FakeLib
+  discord: FakeDiscord
+  gem: GeminiMock
+  clock: FakeClock
+  config: VoiceConfig
+  dir: string
+  logs: string[]
+  qa(): QaRecord[]
+  kinds(kind: string): QaRecord[]
+}
+
+export function makeHarness(env: Record<string, string> = {}): Harness {
+  const dir = mkdtempSync(join(tmpdir(), 'voice-rt-'))
+  const keyFile = join(dir, 'voice.key')
+  writeFileSync(keyFile, `GEMINI_API_KEY=${FAKE_KEY}\n`, { mode: 0o600 })
+  chmodSync(keyFile, 0o600)
+  const media = join(dir, 'media')
+  mkdirSync(media)
+  const config = loadVoiceConfig({
+    DISCORD_VOICE: '1', DISCORD_VOICE_KEY_FILE: keyFile, DISCORD_VOICE_QA_DIR: join(dir, 'qa'),
+    DISCORD_VOICE_MEDIA_ROOTS: media, DISCORD_VOICE_MEDIA_ROOTS_ONLY: '1', ...env,
+  }, { claudeHome: join(dir, 'bot', '.claude'), home: dir })
+  const lib = new FakeLib()
+  const discord = new FakeDiscord()
+  const gem = geminiMock()
+  const clock = new FakeClock()
+  const logs: string[] = []
+  const rt = new VoiceRuntime({
+    config, lib, discord, fetch: gem.fetch, stateDir: join(dir, 'state'), presenceFile: null, pluginVersion: 'test',
+    now: clock.now, log: m => logs.push(m), timers: clock,
+  })
+  return {
+    rt, lib, discord, gem, clock, config, dir, logs,
+    qa: () => rt.qa.readAll(),
+    kinds: (k: string) => rt.qa.readAll().filter(r => r.kind === k),
+  }
+}
