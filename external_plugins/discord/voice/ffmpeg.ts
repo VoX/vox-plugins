@@ -36,8 +36,11 @@ export const PLAY_CODECS = 'mp3,mp3float,vorbis,opus,libopus,flac,aac,aac_fixed,
 /** After SIGTERM, how long ffmpeg gets before SIGKILL. */
 export const KILL_GRACE_MS = 2000
 
-/** Raw PCM from TTS (s16le mono at `rate`) to Ogg Opus. */
-export function ttsArgs(rate: number, volume = 1): string[] {
+/**
+ * Raw PCM from TTS (s16le mono at `rate`) to Ogg Opus. `speed` is the tempo, pitch kept (atempo, 0.5-2): asking the model
+ * for it is unreliable: "quick" made the same lines 3% shorter, "very fast" 19% (2026-12-18).
+ */
+export function ttsArgs(rate: number, volume = 1, speed = 1): string[] {
   if (!Number.isInteger(rate) || rate < 8000 || rate > 96000) throw new Error(`bad PCM rate ${rate}`)
   return [
     ...HEAD,
@@ -48,7 +51,7 @@ export function ttsArgs(rate: number, volume = 1): string[] {
     '-format_whitelist', 's16le', '-codec_whitelist', 'pcm_s16le',
     '-f', 's16le', '-ar', String(rate), '-ac', '1',
     '-i', 'pipe:0',
-    '-af', `volume=${clampVolume(volume).toFixed(2)}`,
+    '-af', `volume=${clampVolume(volume).toFixed(2)}${speed === 1 ? '' : `,atempo=${Math.min(2, Math.max(0.5, speed)).toFixed(2)}`}`,
     ...OUT,
   ]
 }

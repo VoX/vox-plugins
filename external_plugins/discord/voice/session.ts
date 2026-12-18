@@ -931,12 +931,12 @@ export class VoiceSession {
     const pb: Playback = {
       responseId: resp.responseId, tool: a.internal ? 'notice' : 'voice_speak', t0, ttsMs: first.firstAudioMs, firstAudioAt: null,
       playedMs: 0, totalMs: 0, items: chunks.length, finished: 0, interruptedBy: null, answering, written: false,
-      text: spoken, expectedMs: estimateSpeechSeconds(spoken) * 1000,
+      text: spoken, expectedMs: estimateSpeechSeconds(spoken) * 1000 / this.ctx.config.ttsSpeed,
     }
     this.playbacks.set(resp.responseId, pb)
     let cancelled = false
     const count = (s: TtsStream) => {
-      s.done.then(d => { pb.totalMs += (d.bytes / 2 / s.rate) * 1000 }, e => {
+      s.done.then(d => { pb.totalMs += (d.bytes / 2 / s.rate) * 1000 / this.ctx.config.ttsSpeed }, e => {
         if (!(e instanceof TtsAborted) && !cancelled) this.error('tts', (e as Error).message)
       })
     }
@@ -976,7 +976,7 @@ export class VoiceSession {
       }
       this.queue.push({
         responseId: resp.responseId, kind: 'tts', label: `tts ${i + 1}/${chunks.length}`, answering, started: false,
-        input: async () => { const st = await ready; return { data: st.pcm, args: ttsArgs(st.rate, this.ctx.config.ttsVolume) } },
+        input: async () => { const st = await ready; return { data: st.pcm, args: ttsArgs(st.rate, this.ctx.config.ttsVolume, this.ctx.config.ttsSpeed) } },
         cancel,
         pending: () => !settledAt[i] && !cancelled,
       })

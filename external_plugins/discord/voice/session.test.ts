@@ -412,14 +412,14 @@ describe('opt-out', () => {
 })
 
 describe('speaking, linking, barge-in', () => {
-  test('what it says is encoded at DISCORD_VOICE_TTS_VOLUME', async () => {
+  test('what it says is encoded at DISCORD_VOICE_TTS_VOLUME and _SPEED', async () => {
     const d = mkdtempSync(join(tmpdir(), 'voice-vol-')); dirs.push(d)
     const sh = join(d, 'ffmpeg.sh'), log = join(d, 'args')
     writeFileSync(sh, `#!/bin/sh\necho "$@" >> '${log}'\nexec ffmpeg "$@"\n`, { mode: 0o700 })
-    const x = await joined({ DISCORD_VOICE_TTS_VOLUME: '0.5', DISCORD_VOICE_FFMPEG: sh })
+    const x = await joined({ DISCORD_VOICE_TTS_VOLUME: '0.5', DISCORD_VOICE_TTS_SPEED: '1.25', DISCORD_VOICE_FFMPEG: sh })
     await x.rt.callTool('voice_speak', { text: 'four pm.' })
     for (let i = 0; i < 100 && !existsSync(log); i++) await new Promise(r => setTimeout(r, 20))
-    expect(readFileSync(log, 'utf8')).toContain('volume=0.50')
+    expect(readFileSync(log, 'utf8')).toContain('volume=0.50,atempo=1.25')
   })
 
   test('voice_speak: mirrored, linked explicitly via in_reply_to, playback recorded, follow-up window opens', async () => {

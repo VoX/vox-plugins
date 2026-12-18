@@ -30,6 +30,8 @@ export type VoiceConfig = {
   /** One short delivery string sent as annotations[0].style; '' for none. */
   /** Gain on everything the bot SAYS (0-2, 1 = as generated); a played file has its own volume. */
   ttsVolume: number
+  /** Tempo of everything the bot SAYS (0.5-2, 1 = as generated), pitch unchanged. */
+  ttsSpeed: number
   ttsStyle: string
   /** Transcribed minutes per UTC day before listening pauses (decision 7: 120). */
   dailyMinutes: number
@@ -93,6 +95,7 @@ export function loadVoiceConfig(env: Record<string, string | undefined>, ctx: Co
     ttsModel: env.DISCORD_VOICE_TTS_MODEL?.trim() || 'gemini-3.8-flash-lite-tts',
     ttsVoice: env.DISCORD_VOICE_TTS_VOICE?.trim() || 'Leda',
     ttsVolume: num(env.DISCORD_VOICE_TTS_VOLUME, 1, 0, 2),
+    ttsSpeed: num(env.DISCORD_VOICE_TTS_SPEED, 1, 0.5, 2),
     ttsStyle: env.DISCORD_VOICE_TTS_STYLE !== undefined ? env.DISCORD_VOICE_TTS_STYLE.trim() : 'dry deadpan, a little weary, quick',
     dailyMinutes: num(env.DISCORD_VOICE_DAILY_MINUTES, 120, 0, 24 * 60),
     deliver: deliver === 'all' || deliver === 'off' ? deliver : 'addressed',

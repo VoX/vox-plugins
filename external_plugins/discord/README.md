@@ -191,6 +191,7 @@ but the owner behind a salted hash.
 | `DISCORD_VOICE_STATE_DIR` | `~/.local/state/claude-voice-state/<bot>/` (opt-outs, rejoin marker) |
 | `DISCORD_VOICE_STT_MODEL` | `gemini-3.5-flash-lite` |
 | `DISCORD_VOICE_TTS_VOLUME` | 1: the gain on what the bot says, 0-2 (0.5 = half). A played file has its own `volume` |
+| `DISCORD_VOICE_TTS_SPEED` | 1: the tempo of what the bot says, 0.5-2, pitch unchanged (1.25 = a quarter faster) |
 | `DISCORD_VOICE_TTS_MODEL` / `_TTS_VOICE` / `_TTS_STYLE` | `gemini-3.8-flash-lite-tts` / `Leda` / `dry deadpan, a little weary, quick` |
 | `DISCORD_VOICE_DELIVER` | `addressed`; `all` hands the assistant everything said (no name needed) in every voice channel whose own entry does not set `deliver`. The notice says so, and everything said costs a turn |
 | `DISCORD_VOICE_SILENCE_MS` | 1500: the silence that ends an utterance |

@@ -81,6 +81,25 @@ describe('ffmpeg for real (local, no network)', () => {
     expect([vol(), vol('0.5'), vol('9'), vol('-1'), vol('loud')]).toEqual([1, 0.5, 2, 0, 1])
   })
 
+  test('the TTS speed shortens what is said and keeps its pitch; DISCORD_VOICE_TTS_SPEED sets it, 0.5-2, 1 by default', async () => {
+    const rate = 24000, pcm = Buffer.alloc(rate * 4)   // 2 s of 440 Hz
+    for (let i = 0; i < rate * 2; i++) pcm.writeInt16LE(Math.round(Math.sin(i * 2 * Math.PI * 440 / rate) * 8000), i * 2)
+    const run = async (v: number) => {
+      const t = transcode(FFMPEG, ttsArgs(rate, 1, v), pcm)
+      const ogg = await collect(t.stdout); await t.done
+      const d = spawnSync(FFMPEG, ['-v', 'error', '-i', 'pipe:0', '-f', 's16le', '-ar', '24000', '-ac', '1', 'pipe:1'], { input: ogg, maxBuffer: 1 << 26 }).stdout
+      let up = 0; for (let i = 12000; i < 24000; i++) if (d.readInt16LE(i * 2 - 2) < 0 && d.readInt16LE(i * 2) >= 0) up++
+      return { s: d.length / 2 / 24000, hz: up * 2 }
+    }
+    const a = await run(1), b = await run(1.25)
+    expect(a.s / b.s).toBeGreaterThan(1.2)
+    expect(a.s / b.s).toBeLessThan(1.3)
+    expect(Math.abs(b.hz - 440)).toBeLessThan(12)
+    expect(ttsArgs(rate).join(' ')).not.toContain('atempo')
+    const sp = (v?: string) => loadVoiceConfig(v === undefined ? {} : { DISCORD_VOICE_TTS_SPEED: v }, { claudeHome: dir }).ttsSpeed
+    expect([sp(), sp('1.25'), sp('9'), sp('0'), sp('fast')]).toEqual([1, 1.25, 2, 0.5, 1])
+  })
+
   test('a piped file plays', async () => {
     const wav = join(dir, 'tone.wav')
     spawnSync(FFMPEG, ['-v', 'error', '-f', 'lavfi', '-i', 'sine=duration=1', '-y', wav])
