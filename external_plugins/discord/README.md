@@ -136,25 +136,36 @@ reviewed decisions and the Phase 0 results are in [PLAN-voice-channels.md](./PLA
 
 **Listening.** Speech is captured per speaker, cut at 0.8 s of silence, transcribed (Gemini, with the bot's names as
 a hint) and delivered to the assistant only when it names the bot (`voice.names` plus the bot's username and display
-name — not its server nickname; names under 4 letters or common words are ignored) or comes from the person it just
-answered aloud within 30 s of the answer ending (a `voice_play` song opens no such window). Delivered messages carry `voice="1"` and a `v-…`
+name — not its server nickname; names under 4 letters or common words are ignored; with no usable name at all the
+bot joins speak-only and says why) or comes from someone it just answered aloud, from the moment that answer is heard
+until 30 s after it ends (an answer still queued, or a `voice_play` song, opens no window). Back-to-back speech from
+one person is merged, but a group goes out once the fragment that named the bot is 5 s old, or at 6 fragments or 600
+characters, so a question is not held while its asker keeps talking to others. Speech that is mostly the bot's own
+words, heard while it speaks or within 1.5 s after, is its echo through someone's open mic and is dropped. Delivered messages carry `voice="1"` and a `v-…`
 message id; `react`/`edit_message`/`pin`/delete/download refuse a `v-` id, and `reply` with `reply_to: v-…` sends
 without a quote. Bots and opted-out people are never transcribed. The person being answered can interrupt (0.4 s).
-One speaker can use at most 40% of the daily cap. What the notice promised is what happens: turning on listening,
-logging (`voice.qa`) or audio (`voice.qaAudio`) mid-session takes effect only after a new notice says so; turning
-them off takes effect at once. Speech still open or being transcribed when the bot leaves is dropped, not delivered.
+One speaker can use at most 40% of the daily cap. The join notice pings everyone already in the call. What a notice
+promised is what happens: turning on listening, logging (`voice.qa`) or audio (`voice.qaAudio`) mid-session takes
+effect only after a new notice says so, and someone told under narrower terms gets a new notice before they are
+captured again; turning them off takes effect at once. Speech still open or being transcribed when the bot leaves,
+or when listening is turned off, is dropped, not delivered. `dmPolicy: "disabled"` turns voice off too.
 The bot leaves after 2 minutes alone, 30 minutes idle, when voice access is removed, when its connection is stuck
 for a minute, or when someone moves it to another channel, and tells the assistant.
 
 **`/voice`** (registered only with `DISCORD_VOICE=1`; anyone, about themselves): `optout` (stops capture at once,
 including mid-sentence and anything already transcribed but not yet delivered), `optin`, `forget` (deletes your QA
-records and audio now, removes your id from other records, and deletes every saved report), `status`.
+records and audio now, removes your id from other records and from the cap bookkeeping, and — if anything of yours
+was there — deletes every saved report; once per 10 minutes, leaving a count-only trace), `status`. Opt-outs live in
+the voice state dir (below), not the QA dir, so clearing transcripts never clears them; if `optouts.json` cannot be
+read it is moved to `optouts.json.corrupt` and the bot listens to nobody until the owner restores it and deletes that
+file.
 
 **QA log.** Every utterance, transcript, decision, delivery, response and playback is written as JSON lines to
 `<QA dir>/voice-qa.jsonl` (0600, kept `DISCORD_VOICE_QA_DAYS`, default 30; saved reports in `<QA dir>/reports/` are
 kept as long). With `voice.qa: false` only session health and errors are written. The QA dir defaults to
-`~/.local/state/claude-voice/<BOT_SESSION_NAME>/` (also home to `voice.json`, the rejoin marker) and is **refused
-inside any git work tree**. Report: `bun tools/voice-qa-report.ts --since 24h [--bot <name>] [--channel <id>]
+`~/.local/state/claude-voice/<BOT_SESSION_NAME>/` and is **refused inside any git work tree**; so is the voice state
+dir, `~/.local/state/claude-voice-state/<bot>/` (`optouts.json`, `voice.json` the rejoin marker, and `tmp/` for a
+downloaded file while it plays). Report: `bun tools/voice-qa-report.ts --since 24h [--bot <name>] [--channel <id>]
 [--redact] [--flagged|--addressed] [--tz America/New_York] [--out <file>]` writes a timeline (every line starts with
 its record id, flagged lines are marked `⚑[n]`), totals and nine flags (missed, possible false negative, possible
 false positive, unprompted, slow, hearing trouble, addressed but not delivered, answered the wrong person, never
@@ -167,6 +178,7 @@ but the owner behind a salted hash.
 | `DISCORD_VOICE` | off; `1` turns voice on |
 | `DISCORD_VOICE_KEY_FILE` | none: a 0600 file with `GEMINI_API_KEY=…` (read per call, sent only as the `x-goog-api-key` header). Without it the bot can join and play files but not speak or listen. |
 | `DISCORD_VOICE_QA_DIR` / `_QA_DAYS` / `_QA_AUDIO_DAYS` | `~/.local/state/claude-voice/<bot>/` / 30 / 7 |
+| `DISCORD_VOICE_STATE_DIR` | `~/.local/state/claude-voice-state/<bot>/` (opt-outs, rejoin marker) |
 | `DISCORD_VOICE_STT_MODEL` | `gemini-3.5-flash-lite` |
 | `DISCORD_VOICE_TTS_MODEL` / `_TTS_VOICE` / `_TTS_STYLE` | `gemini-3.8-flash-lite-tts` / `Leda` / `dry deadpan, a little weary, quick` |
 | `DISCORD_VOICE_DAILY_MINUTES` | 120 transcribed minutes per UTC day, then listening pauses |
@@ -178,6 +190,14 @@ Turn records in the QA log come from the presence file the hooks already write, 
 `DISCORD_PRESENCE_ACTIVITY=1` or `DISCORD_PRESENCE_TYPING=1`; without them the report cannot tell "not processed"
 from "processed, no answer". `voice/spike/phase0.ts` is the Phase 0 spike against a separate test application; it
 requires `--expect-bot-id` and writes its results to `~/.local/state/claude-voice/spike/` (never into the repo).
+
+**Turning voice off (teardown).** Retention runs inside the voice runtime, so once `DISCORD_VOICE` is unset nothing
+prunes the QA dir any more. Either keep pruning it without the flag — `bun <plugin dir>/tools/voice-qa-report.ts
+--prune --bot <name>` (or `--dir <qa dir>`), e.g. from a daily `systemd --user` timer; it honours
+`DISCORD_VOICE_QA_DAYS` / `_QA_AUDIO_DAYS` or `--days` / `--audio-days` — or delete everything at once:
+`rm -r ~/.local/state/claude-voice/<bot>` removes every transcript, saved report and recording. The state dir
+`~/.local/state/claude-voice-state/<bot>` holds only user ids (opt-outs) and the rejoin marker; keep it if voice may
+come back, so opt-outs still hold, or delete it too. Bots without the flag never touch either dir.
 
 ## Attachments
 
@@ -368,11 +388,12 @@ without it.
   starts only after the notice is posted; opt-out stops capture immediately; delivery is name/follow-up only, merged,
   rate-capped and dunk-aware; TTS is streamed through the Gemini Interactions API; `voice_play` paths are root- and
   state-dir-checked and URLs are https-only with a connect-time public-address check. A QA log outside any git work
-  tree, a report with nine flags, barge-in, auto-leave, a crash-safe rejoin rule, a daily cap and an optional
-  counts-only digest. New dependency `@discordjs/voice` 0.19.2 (pinned; brings `@snazzah/davey`). See
+  tree, a report with nine flags, barge-in, auto-leave, a crash-safe rejoin rule, a daily cap, an echo guard, a
+  standalone `--prune` for teardown, and an optional counts-only digest. New dependency `@discordjs/voice` 0.19.2 (pinned; brings `@snazzah/davey`). See
   [Voice channels](#voice-channels).
 - The start command (`.mcp.json`, `npm start`) no longer refuses to start when `bun install` fails (offline, registry
-  down): it says so on stderr and starts with the existing `node_modules`.
+  down) **if `node_modules` already exists**: it says so on stderr and starts on it. Without `node_modules` a failed
+  install still stops the start.
 
 ### 0.8.6
 - **Admin tools:** `fetch_reactions`, `get_member`, `list_members`, `create_channel`, `edit_channel`, `delete_channel`, `create_thread`, `delete_message`, `bulk_delete`, `add_role`, `remove_role`, `timeout_member`, `kick_member`, `ban_member`, `unban_member`, `set_nickname`. Channel-scoped tools use the same allowlist as `reply`; guild-scoped ones need a server grant. Every call checks the bot's permissions and role hierarchy first and returns a readable refusal. See [Admin tools](#admin-tools).

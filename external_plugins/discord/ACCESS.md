@@ -141,6 +141,7 @@ is turned on per channel or per server with a `voice` object on the same `groups
   the server entry, keeping every other voice field. The option exists only on a voice-enabled bot. `list` shows
   `voice: on`. Removing the grant removes voice with it.
 - **Who may make the bot join** is not in this file: the assistant decides that under its own trust rules.
+- **`dmPolicy: "disabled"` turns voice off as well**, like every other channel: no join, no delivery.
 - **Changes reach a live session within 10 s, and never record more than the notice said.** Turning `deliver` to
   `"off"`, `qa` or `qaAudio` off, or removing voice, applies at once; turning listening, `qa` or `qaAudio` ON posts a
   new notice first and applies only once it is up.

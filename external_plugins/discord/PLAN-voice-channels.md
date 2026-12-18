@@ -8,8 +8,8 @@ also I want you to build in some quality assurance data collection, like for exa
 that can be later reviewed to ensure the bot is recieving and responding appropriately."
 
 Status: **implemented on branch `feat/voice-channels` (Phases 1-3, not rolled out); Phase 0 run live under Bun
-2026-12-18; review 3 (five reviews) fixed on the branch.** §12 lists what changed while building it, §13 what
-changed after review 3. Originally written against `external_plugins/discord/` at `6c5ba80` (plugin `0.8.10`,
+2026-12-18; review 3 (five reviews) and review 4 (two reviews) fixed on the branch.** §12 lists what changed while
+building it, §13 what changed after review 3, §14 after review 4. Originally written against `external_plugins/discord/` at `6c5ba80` (plugin `0.8.10`,
 package `0.2.11`). Library facts are from `@discordjs/voice 0.19.2` / `prism-media 1.3.5` / `discord.js` source,
 installed for inspection only.
 
@@ -590,3 +590,37 @@ named after the finding). In short:
 - **Spike.** Results go to `~/.local/state/claude-voice/spike/` (refused inside a git work tree); `--expect-bot-id` is
   required; step 2 plays streamed TTS through a player configured like the plugin's.
 
+## 14. What changed after review 4 (two independent reviews, 2026-12-18)
+
+Both reviews: no blockers, fit for a supervised trial. Every major and all but two minors fixed, with tests that fail
+on the review-4 code (`voice/review2.test.ts`, named after the finding):
+- **The follow-up window opens when the answer is HEARD** (first audio), not when it is queued, and there is one window
+  per person, so answering B does not close A's. `voice_speak` says how much is queued ahead of it.
+- **The open-mic throttle counts only empty/bracketed-noise results**, over the last 2 minutes; words ("okay",
+  "thanks", a known STT hallucination) never count, and inside a follow-up window a hallucination-list word is an
+  answer, not noise.
+- **A TTS stream that stalls mid-answer is "starved"**: when the player runs dry on an unfinished stream the request is
+  aborted, the rest of the answer dropped and the queue moves on at once (was: up to 120 s, then the stale rest). The
+  watchdog also covers an item while it is preparing. A failed middle chunk ends the answer there (`tts_error`, logged
+  once). Playback records carry `expected_ms`; flag 9 fires on any system-caused end, on 0 ms played, and on audio
+  whose stream never finished.
+- **Merging is bounded**: a group goes out once the fragment that named the bot is 5 s old, or at 6 fragments or 600
+  characters. Flag 5 and the latency totals measure from the fragment that named the bot.
+- **A notice counts only for what it said**: each "told" entry records the terms (logging, audio); someone told under
+  narrower terms is told again before capture. A speak-only session widens qa/qaAudio silently instead of posting the
+  listening notice. The join notice pings the people already present.
+- **Retention without the flag**: `tools/voice-qa-report.ts --prune [--bot|--dir]`, and a README teardown section.
+  Flag-off bots still never touch the filesystem for voice.
+- **Echo guard**: speech heard while the bot speaks (or within 1.5 s) whose words are > 60% the bot's own is
+  `dropped:echo`.
+- Minors: seekable fd input for files and downloads (M4A with the index at the end now plays; 0 ms played is an
+  error and flag 9); piped sources destroyed when ffmpeg exits (fd leak); ffmpeg gets PATH only; a failed late-joiner
+  notice is retried at once; failing widening notices log once per 10 min; the mirror never gates playback and is cut
+  to 2000 chars; a throw in `start()` leaves no session; `qa:false` session records name nobody; `/voice forget` is
+  serialised with prune (and both stream), filters records written meanwhile, keeps reports when the caller had none,
+  has a 10-minute cooldown, leaves a count-only tombstone and clears the caller from `usage.json`; opt-out mid-STT
+  deletes that audio; turning listening off drops queued and in-flight STT; the digest reads only the last day,
+  streamed; the instructions name the real media roots, an absolute report path and nine flags; a bot with no usable
+  spoken name joins speak-only and says why; `dmPolicy: "disabled"` stops voice; a failed bot lookup counts as a bot;
+  opt-outs live in a separate state dir and fail closed (`optouts.json.corrupt`); the start command tolerates a failed
+  `bun install` only when `node_modules` exists.
