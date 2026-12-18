@@ -6,7 +6,10 @@
  *
  *  - MERGE: fragments from one speaker less than 1.2 s apart become one delivery. A group is held until
  *    1.2 s after its last fragment ended, and longer if that speaker already has a newer utterance in
- *    flight that started inside the gap (it will join the group when its transcript arrives).
+ *    flight that started inside the gap (it will join the group when its transcript arrives). BOUNDED: a
+ *    group is flushed once it has MAX_GROUP_FRAGMENTS fragments or MAX_GROUP_CHARS characters, or once its
+ *    first name-matched fragment ended NAMED_HOLD_MS ago — so a question is not held hostage by a speaker
+ *    who keeps talking to other people, and their chatter is not delivered with it.
  *  - ADDRESSED: any fragment named the bot (voice.names, ≥ 0.85), or the speaker is the person being
  *    answered and the group began inside their follow-up window.
  *  - DUNK: a dunked channel drops it unless allow_mentions is set AND the bot was named (a follow-up is
@@ -22,6 +25,9 @@ import { voiceDunkVerdict, type DunkLike } from './access'
 export const MERGE_GAP_MS = 1200
 export const RATE_CAP_MS = 3000
 export const FOLLOWUP_MS = 30_000
+export const MAX_GROUP_FRAGMENTS = 6
+export const MAX_GROUP_CHARS = 600
+export const NAMED_HOLD_MS = 5_000
 
 export type Fragment = {
   id: string
@@ -50,8 +56,8 @@ export type PlannerDeps = {
    */
   speakerBusy(userId: string, from: number, to: number): boolean
   dunk(): DunkLike
-  /** The person being answered and until when (Infinity while the answer is still playing). */
-  followup(): { userId: string; until: number } | null
+  /** Until when this speaker is inside a follow-up window (Infinity while their answer plays), or null. */
+  followup(userId: string): number | null
   /** Write the delivery record, send the notification. Resolves true if it was handed to Claude. */
   deliver(group: DeliveryGroup): Promise<boolean>
   /** userId: the speaker, so every outcome record names whose speech it was (for /voice forget). */
@@ -80,6 +86,7 @@ export class DeliveryPlanner {
       h.fragments.sort((a, b) => a.start - b.start)
       h.firstStart = Math.min(h.firstStart, f.start)
       h.lastEnd = Math.max(h.lastEnd, f.end)
+      if (this.full(h)) { void this.flushNow(f.userId); return }
       this.schedule(f.userId, h)
       return
     }
@@ -114,15 +121,28 @@ export class DeliveryPlanner {
     return this.held.size
   }
 
+  /** When a group must go regardless of the speaker still talking: its first name-matched fragment is old enough. */
+  private namedDeadline(h: Held): number {
+    const named = h.fragments.find(f => f.nameMatched)
+    return named ? named.end + NAMED_HOLD_MS : Infinity
+  }
+
+  private full(h: Held): boolean {
+    if (h.fragments.length >= MAX_GROUP_FRAGMENTS) return true
+    if (h.fragments.reduce((n, f) => n + f.text.length + 1, 0) >= MAX_GROUP_CHARS) return true
+    return this.deps.now() >= this.namedDeadline(h)
+  }
+
   private schedule(userId: string, h: Held): void {
     if (h.timer !== null) this.deps.clearTimer(h.timer)
-    const wait = Math.max(0, h.lastEnd + MERGE_GAP_MS - this.deps.now())
+    const now = this.deps.now()
+    const wait = Math.max(0, Math.min(h.lastEnd + MERGE_GAP_MS, this.namedDeadline(h)) - now)
     h.timer = this.deps.setTimer(() => {
       h.timer = null
       // A newer utterance from the same speaker started inside the gap and is still being transcribed:
       // wait for it (add() or poke() reschedules). Bounded: that utterance ends within 60 s and its STT
-      // within 10 s, and either path calls back here.
-      if (this.deps.speakerBusy(userId, h.firstStart, h.lastEnd)) return
+      // within 10 s, and either path calls back here. Never past the named deadline.
+      if (!this.full(h) && this.deps.speakerBusy(userId, h.firstStart, h.lastEnd)) return
       void this.flushNow(userId)
     }, wait)
   }
@@ -134,8 +154,8 @@ export class DeliveryPlanner {
     if (h.timer !== null) this.deps.clearTimer(h.timer)
     const frags = [...h.fragments].sort((a, b) => a.start - b.start)
     const nameMatched = frags.some(f => f.nameMatched)
-    const fu = this.deps.followup()
-    const followup = !nameMatched && fu !== null && fu.userId === userId && frags[0]!.start <= fu.until
+    const until = this.deps.followup(userId)
+    const followup = !nameMatched && until !== null && frags[0]!.start <= until
     const each = (o: string) => { for (const f of frags) this.deps.outcome(f.id, o, f.userId) }
     if (!nameMatched && !followup) return each('not_addressed')
     if (voiceDunkVerdict(this.deps.dunk(), nameMatched) === 'dunked') return each('dunked')

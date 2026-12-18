@@ -245,15 +245,15 @@ describe('consent', () => {
     const x = await joined()
     const before = x.discord.posts.length
     // A's notice is 23 h 40 min old (rather than running 24 h of fake clock): the next tick refreshes it.
-    const shown: Map<string, number> = (x.rt as any).noticeShown
-    shown.set(`${VC}:${A}`, x.clock.now() - (24 * 3_600_000 - 20 * 60_000))
+    const shown: Map<string, { at: number; qa: boolean; qaAudio: boolean }> = (x.rt as any).noticeShown
+    shown.set(`${VC}:${A}`, { at: x.clock.now() - (24 * 3_600_000 - 20 * 60_000), qa: true, qaAudio: false })
     await x.clock.advance(10_001)
     expect(x.discord.posts.slice(before).filter(p => p.mentions.includes(A)).length).toBe(1)
     // ...and if one DID lapse (e.g. the refresh post failed), speaking re-posts it rather than being ignored forever.
-    shown.set(`${VC}:${B}`, x.clock.now() - 25 * 3_600_000)
+    shown.set(`${VC}:${B}`, { at: x.clock.now() - 25 * 3_600_000, qa: true, qaAudio: false })
     x.lib.conn.talk(B, 30); x.lib.conn.silence(B, false)
     await x.clock.advance(1000)
-    expect(x.discord.posts.filter(p => p.mentions.includes(B)).length).toBe(1)
+    expect(x.discord.posts.slice(before).filter(p => p.mentions.includes(B)).length).toBe(1)
     expect(x.kinds('outcome').map(o => o.outcome)).toContain('dropped:no_notice')
     await say(x, B, 40, 'tinyclaw hi')
     expect(x.lib.conn.subscribeCalls).toContain(B)
@@ -414,8 +414,9 @@ describe('audio pipeline (fake player)', () => {
     x.lib.player.startPlaying(); x.lib.player.finishPlaying(500)
     await flush(); await flush()
     expect(fetched).toEqual(['https://example.com/a.mp3'])    // its turn
-    // The fake player never starts it: the watchdog skips it after 15 s and plays the third item.
-    await x.clock.advance(16_000)
+    // The fake player never starts it: the watchdog skips it (15 s + the 60 s download allowance for a URL)
+    // and plays the third item.
+    await x.clock.advance(76_000)
     expect(x.lib.player.plays.length).toBe(3)
     expect(x.kinds('error').some(e => String(e.code).includes('did not start'))).toBe(true)
   })
@@ -457,7 +458,8 @@ describe('QA log and report', () => {
     writeFileSync(old, 'alice "my bank pin is 1234"\n'); writeFileSync(fresh, 'alice said a thing\n')
     const t = (x.clock.now() - 40 * 86_400_000) / 1000; utimesSync(old, t, t)
     x.rt.qa.write('session', { channel: VC, reason: 'join' })     // forget's main path, not the no-log one
-    const pr = x.rt.qa.prune()
+    x.rt.qa.write('utterance', { channel: VC, id: 'u_a1', user_id: A })   // A has something to forget
+    const pr = await x.rt.qa.prune()
     expect(pr.reports).toBe(1)
     expect(existsSync(old)).toBe(false)
     const msg = await x.rt.slash(A, 'forget', GUILD)

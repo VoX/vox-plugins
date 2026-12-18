@@ -15,6 +15,12 @@ export type VoiceConfig = {
   /** Path of a 0600 file holding GEMINI_API_KEY. null = "not configured" (STT/TTS refuse with that message). */
   keyFile: string | null
   qaDir: string
+  /**
+   * Voice STATE that must survive deleting the QA dir: opt-outs, the rejoin marker, play scratch files.
+   * Default ~/.local/state/claude-voice-state/<bot> — a sibling of the QA root, so clearing transcripts never
+   * clears who opted out.
+   */
+  stateDir: string
   qaDays: number
   qaAudioDays: number
   sttModel: string
@@ -52,6 +58,7 @@ export function loadVoiceConfig(env: Record<string, string | undefined>, ctx: Co
   const home = ctx.home ?? homedir()
   const bot = safeName(ctx.botName ?? env.BOT_SESSION_NAME ?? 'default')
   const qaDir = env.DISCORD_VOICE_QA_DIR?.trim() || join(home, '.local', 'state', 'claude-voice', bot)
+  const stateDir = env.DISCORD_VOICE_STATE_DIR?.trim() || join(home, '.local', 'state', 'claude-voice-state', bot)
   // Default root: the bot's own media dir only (~/claude-discord/<bot>/media when CLAUDE_CONFIG_DIR is
   // ~/claude-discord/<bot>/.claude). NOT the whole /tmp/claude-<uid> tree, which holds every session's scratch
   // files for this uid; add a narrower dir with DISCORD_VOICE_MEDIA_ROOTS if one is needed.
@@ -61,6 +68,7 @@ export function loadVoiceConfig(env: Record<string, string | undefined>, ctx: Co
     enabled: env.DISCORD_VOICE === '1',
     keyFile: env.DISCORD_VOICE_KEY_FILE?.trim() || null,
     qaDir,
+    stateDir,
     qaDays: num(env.DISCORD_VOICE_QA_DAYS, 30, 1, 365),
     qaAudioDays: num(env.DISCORD_VOICE_QA_AUDIO_DAYS, 7, 1, 30),
     // Measured 2026-12-18 (parent, VoX's 8 real clips): 3.5 Flash-Lite as fast as 2.5 Flash (0.77 s median)
@@ -110,16 +118,16 @@ export function gitWorkTreeOf(p: string): string | null {
  * Create (or tighten) the QA dir: 0700, and REFUSED inside any git work tree (plan §1: the bot's state dir
  * is in a work tree pushed to a backup repo, so a QA log there would be published). Throws with the reason.
  */
-export function ensureQaDir(dir: string): string {
-  if (!isAbsolute(dir)) throw new Error(`voice QA dir must be absolute, got ${JSON.stringify(dir)}`)
+export function ensureQaDir(dir: string, what = 'QA', envName = 'DISCORD_VOICE_QA_DIR'): string {
+  if (!isAbsolute(dir)) throw new Error(`voice ${what} dir must be absolute, got ${JSON.stringify(dir)}`)
   const repo = gitWorkTreeOf(dir)
-  if (repo) throw new Error(`voice QA dir ${dir} is inside the git work tree ${repo} — refusing (it would be committed). Set DISCORD_VOICE_QA_DIR outside any repo.`)
+  if (repo) throw new Error(`voice ${what} dir ${dir} is inside the git work tree ${repo} — refusing (it would be committed). Set ${envName} outside any repo.`)
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   chmodSync(dir, 0o700)
   // Check again on the realpath now that it exists: a symlinked QA dir pointing into a repo is the same leak.
   const real = realpathSync(dir)
   const repo2 = gitWorkTreeOf(real)
-  if (repo2) throw new Error(`voice QA dir ${dir} resolves to ${real}, inside the git work tree ${repo2} — refusing.`)
+  if (repo2) throw new Error(`voice ${what} dir ${dir} resolves to ${real}, inside the git work tree ${repo2} — refusing.`)
   if ((statSync(real).mode & 0o077) !== 0) chmodSync(real, 0o700)
   return real
 }

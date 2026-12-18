@@ -200,7 +200,7 @@ describe('QA log', () => {
     expect(readFileSync(q.file, 'utf8').trim().split('\n').length).toBe(2)
     expect(statSync(q.file).mode & 0o777).toBe(0o600)
   })
-  test('prune boundary: a record exactly at the cutoff is kept, one ms older is dropped; audio by mtime', () => {
+  test('prune boundary: a record exactly at the cutoff is kept, one ms older is dropped; audio by mtime', async () => {
     const d = join(dir, 'qa2'); mkdirSync(d)
     let now = Date.parse('2026-12-01T00:00:00Z')
     const q = new QaLog({ dir: d, days: 30, audioDays: 7, now: () => now })
@@ -212,7 +212,7 @@ describe('QA log', () => {
     q.saveAudio('a_old', Buffer.from('x')); q.saveAudio('a_new', Buffer.from('y'))
     const old = (now - 8 * 86_400_000) / 1000
     utimesSync(join(q.audioDir, 'a_old.ogg'), old, old)
-    expect(q.prune()).toEqual({ records: 1, audio: 1, reports: 0 })
+    expect(await q.prune()).toEqual({ records: 1, audio: 1, reports: 0 })
     expect(q.readAll().map(r => r.id)).toEqual(['edge', 'new'])
     expect(existsSync(join(q.audioDir, 'a_new.ogg'))).toBe(true)
   })

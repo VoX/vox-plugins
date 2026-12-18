@@ -19,14 +19,14 @@
  * usually the bot's name.
  */
 
-import { createReadStream } from 'fs'
-import { basename } from 'path'
+import { closeSync, mkdirSync, openSync, unlinkSync, writeFileSync } from 'fs'
+import { basename, join } from 'path'
 import type { Readable } from 'stream'
 import { OggOpusWriter } from './ogg'
-import { matchName, defaultVoiceNames, validVoiceName } from './names'
+import { matchName, defaultVoiceNames, validVoiceName, normalizeSpeech } from './names'
 import { classifyTranscript, stripTtsTags, synthesizeStream, transcribe, validateStyle, TtsAborted, type FetchLike, type TtsStream } from './gemini'
-import { playArgs, ttsArgs, transcode, clampVolume, type Transcode } from './ffmpeg'
-import { checkPlayPath, checkPlayUrl } from './media'
+import { playArgs, ttsArgs, transcode, clampVolume, type Transcode, type FdInput } from './ffmpeg'
+import { checkPlayPath, checkPlayUrl, PLAY_DOWNLOAD_DEADLINE_MS } from './media'
 import { chunkForTts, estimateSpeechSeconds, MAX_SPEAK_CHARS } from './text'
 import { DeliveryPlanner, FOLLOWUP_MS, MERGE_GAP_MS, type DeliveryGroup, type Fragment } from './planner'
 import { resolveVoicePolicy, voiceSpeakerAllowed, type VoicePolicy } from './access'
@@ -58,6 +58,18 @@ export const CONN_STUCK_MS = 60_000
 /** Playback watchdog: an item that has not started, or makes no progress, for this long is abandoned. */
 export const PLAY_START_TIMEOUT_MS = 15_000
 export const PLAY_STALL_MS = 10_000
+/** The open-mic throttle looks at this person's last results within this long. */
+export const NOISE_WINDOW_MS = 2 * 60_000
+/** Echo: the bot's own voice heard through someone's open mic, within this long after it stopped speaking. */
+export const ECHO_TAIL_MS = 1_500
+export const ECHO_OVERLAP = 0.6
+/** Discord's message limit, for the chat mirror. */
+export const MAX_MESSAGE_CHARS = 2000
+/** A widening notice that keeps failing is logged at most this often. */
+export const WIDEN_ERROR_GAP_MS = 10 * 60_000
+
+/** What a person was told, and when: a notice counts only if it covers what is recorded NOW. */
+export type NoticeEntry = { at: number; qa: boolean; qaAudio: boolean }
 
 export type SttJob = {
   id: string
@@ -91,8 +103,10 @@ export type SessionCtx = {
   enqueueStt(job: SttJob): void
   uttId(): string
   respId(): string
-  /** `${channel}:${user}` → when a LISTENING notice was last shown to them there. */
-  noticeShown: Map<string, number>
+  /** `${channel}:${user}` → when a LISTENING notice was last shown to them there, and what it said. */
+  noticeShown: Map<string, NoticeEntry>
+  /** A private (0700) dir for downloaded voice_play files while they play. */
+  scratchDir: string
   /** Delivery health: quota alarm, logged out, and what the turn observer knows. */
   deliveryHealth(): Record<string, unknown>
   voiceEvent(channelId: string, kind: string, text: string): void
@@ -113,6 +127,8 @@ type OpenUtt = {
   decryptError: string | null
   discard: boolean
   closed: boolean
+  /** Bot-ness still being looked up: the utterance is held until it resolves (unknown = bot). */
+  botCheck: Promise<boolean> | null
 }
 
 type UnsubReason = 'optout' | 'cap' | 'user_cap' | 'excluded' | 'no_notice'
@@ -133,6 +149,10 @@ type Playback = {
   interruptedBy: string | null
   answering: string | null
   written: boolean
+  /** What is being said (tags stripped): for the echo guard. */
+  text: string | null
+  /** Estimated length of the whole spoken answer (TTS only). */
+  expectedMs: number | null
 }
 
 type PlayItem = {
@@ -141,9 +161,11 @@ type PlayItem = {
   label: string
   /** Who may barge in on this item (the person being answered). */
   answering: string | null
-  input(): Promise<{ data: Buffer | Readable; args: string[] }>
+  input(): Promise<{ data: Buffer | Readable | FdInput; args: string[] }>
   /** Stop work this item has not finished yet (an in-flight TTS stream). */
   cancel?(): void
+  /** TTS: true while this item's stream is still downloading (not yet resolved or failed). */
+  pending?(): boolean
   tc?: Transcode
   res?: VResource
   started: boolean
@@ -182,7 +204,8 @@ export class VoiceSession {
   private inflight = new Map<string, Array<{ start: number; end: number }>>()
   private planner: DeliveryPlanner
   private deliveries: Delivered[] = []
-  private followup: { userId: string; until: number } | null = null
+  /** Follow-up windows per person being answered: until when (Infinity while their answer plays). */
+  private followups = new Map<string, number>()
   private lastAddressed: { userId: string; at: number } | null = null
   private queue: PlayItem[] = []
   private current: PlayItem | null = null
@@ -195,7 +218,10 @@ export class VoiceSession {
   private notReadySince: number | null = null
   private decryptErrors: number[] = []
   private sttFails = 0
-  private noise = new Map<string, { recent: boolean[]; lastSttAt: number }>()
+  private noise = new Map<string, Array<{ at: number; bad: boolean }>>()
+  /** What the bot is saying or just said, for the echo guard. */
+  private spoken: Array<{ responseId: string; text: string; from: number; to: number | null }> = []
+  private widenErrorAt = -Infinity
   private capNotified = false
   private renoticeAt = new Map<string, number>()
   private stopGen = 0
@@ -227,7 +253,7 @@ export class VoiceSession {
         return (this.inflight.get(u) ?? []).some(x => x.end >= lo && x.start <= hi)
       },
       dunk: () => ctx.discord.dunk(this.channelId),
-      followup: () => this.followup,
+      followup: u => this.followupUntil(u),
       deliver: g => this.deliver(g),
       outcome: (id, o, userId) => { this.qa('outcome', { id, user_id: userId, outcome: o }) },
     })
@@ -247,9 +273,9 @@ export class VoiceSession {
    * deliberately not used: anyone who can rename the bot could otherwise set it to a common word and have
    * all chatter delivered. Used for both the matcher and the STT name hint.
    */
-  names(): string[] {
+  names(p: VoicePolicy = this.policy): string[] {
     const b = this.ctx.discord.botNames(this.guildId)
-    const raw = [...(this.policy.settings.names ?? []), ...defaultVoiceNames(b.username, b.displayName)]
+    const raw = [...(p.settings.names ?? []), ...defaultVoiceNames(b.username, b.displayName)]
     const out: string[] = []
     for (const n of raw) {
       const v = validVoiceName(n)
@@ -289,12 +315,25 @@ export class VoiceSession {
   }
 
   noticeShownTo(userId: string): boolean {
-    const t = this.ctx.noticeShown.get(this.noticeKey(userId))
-    return t !== undefined && this.ctx.now() - t < NOTICE_TTL_MS
+    const e = this.ctx.noticeShown.get(this.noticeKey(userId))
+    if (!e || this.ctx.now() - e.at >= NOTICE_TTL_MS) return false
+    // Told under narrower terms (no logging, no audio) is not told about what is recorded now.
+    return (!this.consent.qa || e.qa) && (!this.consent.qaAudio || e.qaAudio)
   }
 
+  /** Record that this person has now been told, and what about (the current consent). */
+  private markNoticed(userId: string): void {
+    this.ctx.noticeShown.set(this.noticeKey(userId), { at: this.ctx.now(), qa: this.consent.qa, qaAudio: this.consent.qaAudio })
+  }
+
+  /** Who and what a session record may name: nothing about people when the channel keeps no QA log. */
+  private people(present: string[], notice?: string): Record<string, unknown> {
+    return this.consent.qa ? { present, ...(notice !== undefined ? { notice } : {}) } : {}
+  }
+
+  /** Listening needs a key AND at least one usable spoken name: otherwise everything is sent and nothing can be addressed. */
   private wanted(p: VoicePolicy = this.policy): Consent {
-    return { listen: p.settings.deliver === 'addressed' && this.ctx.keyConfigured(), qa: p.settings.qa, qaAudio: p.settings.qaAudio }
+    return { listen: p.settings.deliver === 'addressed' && this.ctx.keyConfigured() && this.names(p).length > 0, qa: p.settings.qa, qaAudio: p.settings.qaAudio }
   }
 
   // ── join ──────────────────────────────────────────────────────────────────────────────────────────
@@ -334,15 +373,21 @@ export class VoiceSession {
     // Who is here. Bot-ness is resolved (users.fetch, cached) before the notice so the notice record and
     // the "alone" check see humans only.
     const present = this.ctx.discord.presentUserIds(this.guildId, this.channelId).filter(u => u !== this.ctx.discord.botUserId())
+    // A lookup that fails counts as a bot: never noticed, never transcribed, until it resolves.
     const humans: string[] = []
-    for (const u of present) { if (!(await this.ctx.discord.isBot(u).catch(() => false))) humans.push(u) }
+    for (const u of present) { if (!(await this.ctx.discord.isBot(u).catch(() => true))) humans.push(u) }
     abortIfLeft()
 
-    this.consent = { ...this.wanted(), listen: opts.listen }
-    this.listenMode = opts.listen ? 'addressed' : 'off'
-    this.noticeText = opts.listen ? this.fullNotice() : this.speakOnlyNotice()
+    // No usable spoken name: everything would be sent to Google and logged, and nothing could ever be
+    // addressed. Join speak-only and say why.
+    const noNames = opts.listen && this.names().length === 0
+    const listen = opts.listen && !noNames
+    this.consent = { ...this.wanted(), listen }
+    this.listenMode = listen ? 'addressed' : 'off'
+    // The listening notice pings everyone already here, as a late joiner's does.
+    this.noticeText = listen ? `${humans.map(u => `<@${u}>`).join(' ')}${humans.length ? ' ' : ''}${this.fullNotice()}` : this.speakOnlyNotice()
     try {
-      await this.ctx.discord.postText(this.channelId, this.noticeText)
+      await this.ctx.discord.postText(this.channelId, this.noticeText, listen ? humans : [])
     } catch (e) {
       const msg = (e as Error).message
       this.error('notice', msg)
@@ -351,16 +396,16 @@ export class VoiceSession {
     }
     // Left while the notice was posting (connection destroyed, revoked): no listening, no tick.
     abortIfLeft()
-    const now = this.ctx.now()
     // Only a LISTENING notice counts as having been told.
-    if (opts.listen) for (const u of humans) this.ctx.noticeShown.set(this.noticeKey(u), now)
+    if (listen) for (const u of humans) this.markNoticed(u)
     this.qa('session', {
-      guild: this.guildId, reason: opts.reason, notice_posted: true, notice: this.noticeText,
-      present: humans, listening: this.listenMode, qa_audio: this.consent.qaAudio, plugin_version: this.ctx.pluginVersion,
+      guild: this.guildId, reason: opts.reason, notice_posted: true, ...this.people(humans, this.noticeText),
+      listening: this.listenMode, qa_audio: this.consent.qaAudio, plugin_version: this.ctx.pluginVersion,
+      ...(noNames ? { not_listening: 'no_usable_names' } : {}),
       models: { stt: this.ctx.config.sttModel, tts: this.ctx.config.ttsModel, voice: this.ctx.config.ttsVoice },
     })
     // Only now: the notice is up.
-    this.listening = opts.listen
+    this.listening = listen
     this.starting = false
     if (this.policy.settings.announce) void this.speak({ text: this.noticeText, internal: true }).catch(e => this.error('notice', `spoken notice: ${(e as Error).message}`))
     this.tick = this.ctx.setRepeat(() => this.onTick(), TICK_MS)
@@ -369,7 +414,8 @@ export class VoiceSession {
     for (const u of this.pendingJoiners) void this.onUserJoined(u).catch(e => this.error('notice', String((e as Error).message)))
     this.pendingJoiners.clear()
     const names = humans.map(u => this.ctx.discord.username(u))
-    return `joined <#${this.channelId}>; notice posted; listening: ${this.listenMode}; present: ${names.length ? names.join(', ') : '(nobody else)'}`
+    const why = noNames ? '\nNOT listening: none of the bot\'s names works as a spoken name (each needs ≥ 4 letters and must not be a common word) — set voice.names in access.json' : ''
+    return `joined <#${this.channelId}>; notice posted; listening: ${this.listenMode}; present: ${names.length ? names.join(', ') : '(nobody else)'}${why}`
   }
 
   private attach(conn: VConn): void {
@@ -427,7 +473,7 @@ export class VoiceSession {
 
     const stream = this.conn.subscribe(userId, SILENCE_MS)
     const now = this.ctx.now()
-    const u: OpenUtt = { userId, stream, writer: new OggOpusWriter(), startedAt: now, lastPacketAt: now, run: 0, preReady: 0, decryptError: null, discard: false, closed: false }
+    const u: OpenUtt = { userId, stream, writer: new OggOpusWriter(), startedAt: now, lastPacketAt: now, run: 0, preReady: 0, decryptError: null, discard: false, closed: false, botCheck: null }
     this.open.set(userId, u)
     const conn = this.conn
     stream.on('data', pkt => {
@@ -445,9 +491,13 @@ export class VoiceSession {
     stream.on('error', e => { u.decryptError = e.message })
     stream.once('end', () => this.closeUtterance(u))
     stream.once('close', () => this.closeUtterance(u))
-    // Bot-ness not known yet: resolve in parallel, discard the utterance if it turns out to be a bot.
+    // Bot-ness not known yet: resolve in parallel (capture must start now, synchronously). Until it resolves
+    // the utterance is held at close; a bot — or a lookup that FAILS — discards it.
     if (this.ctx.discord.isBotCached(userId) === undefined) {
-      void this.ctx.discord.isBot(userId).then(b => { if (b) { u.discard = true; try { stream.destroy() } catch {} } }).catch(() => {})
+      u.botCheck = this.ctx.discord.isBot(userId).catch(() => true).then(b => {
+        if (b) { u.discard = true; try { stream.destroy() } catch {} }
+        return b
+      })
     }
   }
 
@@ -503,12 +553,28 @@ export class VoiceSession {
     this.open.delete(u.userId)
     if (u.discard) return   // a bot: never recorded, never transcribed
     const end = this.ctx.now()
+    if (u.botCheck) {
+      const check = u.botCheck
+      u.botCheck = null
+      void check.then(isBot => { if (!isBot && !u.discard) this.processClosed(u, end) })
+        .catch(e => this.error('listen', String((e as Error)?.message ?? e)))
+      return
+    }
+    this.processClosed(u, end)
+  }
+
+  /** Why speech can no longer go anywhere, or null: the session left, or listening was turned off. */
+  private stopped(): string | null {
+    return this.left ? 'dropped:left' : !this.listening ? 'dropped:listening_off' : null
+  }
+
+  private processClosed(u: OpenUtt, end: number): void {
     const durationMs = u.writer.durationMs
     const start = u.startedAt
     const id = this.ctx.uttId()
     let outcome: string | null = null
     if (this.ctx.optedOut(u.userId)) outcome = 'dropped:optout_midway'
-    else if (this.left || !this.listening) outcome = 'dropped:left'
+    else if (this.stopped()) outcome = this.stopped()
     else if (u.decryptError) outcome = 'dropped:decrypt'
     else if (durationMs < MIN_UTTERANCE_MS) outcome = 'dropped:short'
     else if (this.ctx.capReached()) outcome = 'dropped:cap'
@@ -543,33 +609,65 @@ export class VoiceSession {
       id, userId: u.userId, session: this, audio: audio!,
       drop: (o: string) => {
         finish()
+        if (o === 'dropped:optout_midway') this.ctx.qa.deleteAudio(id)
         this.qa('outcome', { id, user_id: u.userId, outcome: o })
         this.planner.poke(u.userId)
       },
       run: async () => {
         try {
-          if (this.left) { this.qa('outcome', { id, user_id: u.userId, outcome: 'dropped:left' }); return }
+          const st = this.stopped()
+          if (st) { this.qa('outcome', { id, user_id: u.userId, outcome: st }); return }
           await this.transcribeOne(id, u.userId, start, u.lastPacketAt, audio!)
         } finally { finish(); this.planner.poke(u.userId) }
       },
     })
   }
 
+  /**
+   * The open-mic throttle: someone whose recent results (last 2 min, at least 5) were more than 80% empty or
+   * bracketed noise is not re-sent to STT within 30 s of their last one. Words — "okay", "thanks", a known
+   * STT hallucination — never count against them: those are how people answer a question.
+   */
   private noiseThrottled(userId: string): boolean {
-    const n = this.noise.get(userId)
-    if (!n || n.recent.length < 5) return false
-    const bad = n.recent.filter(x => !x).length / n.recent.length
-    if (bad <= 0.8) return false
-    if (this.ctx.now() - n.lastSttAt < 30_000) return true
-    return false
+    const now = this.ctx.now()
+    const n = (this.noise.get(userId) ?? []).filter(x => now - x.at < NOISE_WINDOW_MS)
+    this.noise.set(userId, n)
+    if (n.length < 5) return false
+    if (n.filter(x => x.bad).length / n.length <= 0.8) return false
+    return now - n[n.length - 1]!.at < 30_000
   }
 
-  private noteNoise(userId: string, speech: boolean): void {
-    const n = this.noise.get(userId) ?? { recent: [], lastSttAt: 0 }
-    n.recent.push(speech)
-    if (n.recent.length > 10) n.recent.shift()
-    n.lastSttAt = this.ctx.now()
+  private noteNoise(userId: string, bad: boolean): void {
+    const n = this.noise.get(userId) ?? []
+    n.push({ at: this.ctx.now(), bad })
+    if (n.length > 10) n.shift()
     this.noise.set(userId, n)
+  }
+
+  /** Until when this person is inside a follow-up window, or null. */
+  private followupUntil(userId: string): number | null {
+    const until = this.followups.get(userId)
+    if (until === undefined) return null
+    if (until < this.ctx.now() - FOLLOWUP_MS) { this.followups.delete(userId); return null }
+    return until
+  }
+
+  /**
+   * Echo: the bot's own voice coming back through someone's open mic. Speech that overlaps (or follows within
+   * 1.5 s) something the bot was saying, and whose words are mostly the bot's words, is not that person's.
+   */
+  private isEcho(text: string, start: number, end: number): boolean {
+    const words = normalizeSpeech(text).split(' ').filter(Boolean)
+    if (words.length < 2) return false
+    const now = this.ctx.now()
+    for (const sp of this.spoken) {
+      const to = (sp.to ?? now) + ECHO_TAIL_MS
+      if (end < sp.from || start > to) continue
+      const said = new Set(normalizeSpeech(sp.text).split(' ').filter(Boolean))
+      const hit = words.filter(w => said.has(w)).length / words.length
+      if (hit > ECHO_OVERLAP) return true
+    }
+    return false
   }
 
   private recentAddressed(): string | null {
@@ -584,30 +682,40 @@ export class VoiceSession {
       text = r.text; ms = r.ms
       this.sttFails = 0
     } catch (e) {
-      if (this.ctx.optedOut(userId)) { this.qa('outcome', { id, user_id: userId, outcome: 'dropped:optout_midway' }); return }
-      if (this.left) { this.qa('outcome', { id, user_id: userId, outcome: 'dropped:left' }); return }
+      if (this.ctx.optedOut(userId)) { this.ctx.qa.deleteAudio(id); this.qa('outcome', { id, user_id: userId, outcome: 'dropped:optout_midway' }); return }
+      const st = this.stopped()
+      if (st) { this.qa('outcome', { id, user_id: userId, outcome: st }); return }
       this.qa('outcome', { id, user_id: userId, outcome: 'dropped:stt_error' })
       this.error('stt', (e as Error).message, id)
       if (++this.sttFails === 3) this.ctx.voiceEvent(this.channelId, 'stt_failing', `speech-to-text failed 3 times in a row in <#${this.channelId}> (${(e as Error).message})`)
       return
     }
-    // Opted out, or the session left, while this was in flight: no transcript is written, nothing delivered.
-    if (this.ctx.optedOut(userId)) { this.qa('outcome', { id, user_id: userId, outcome: 'dropped:optout_midway' }); return }
-    if (this.left) { this.qa('outcome', { id, user_id: userId, outcome: 'dropped:left' }); return }
+    // Opted out, left, or listening turned off while this was in flight: no transcript, nothing delivered,
+    // and an opted-out person's audio is deleted too.
+    if (this.ctx.optedOut(userId)) { this.ctx.qa.deleteAudio(id); this.qa('outcome', { id, user_id: userId, outcome: 'dropped:optout_midway' }); return }
+    const st = this.stopped()
+    if (st) { this.qa('outcome', { id, user_id: userId, outcome: st }); return }
     this.recentStt.push(ms); if (this.recentStt.length > 50) this.recentStt.shift()
-    const cls = classifyTranscript(text)
+    const until = this.followupUntil(userId)
+    const inFollowup = until !== null && start <= until
+    let cls = classifyTranscript(text)
+    // "Okay." answering "want me to restart it?" is an answer, not an STT hallucination.
+    if (cls === 'hallucination' && inFollowup) cls = 'ok'
     const m = matchName(text, this.names())
-    const fu = this.followup
-    const followup = m.verdict !== 'addressed' && fu !== null && fu.userId === userId && start <= fu.until
+    const followup = m.verdict !== 'addressed' && inFollowup
     this.qa('transcript', {
       id, user_id: userId, text, stt_ms: ms,
       addressed: m.verdict === 'addressed' ? `name:${m.name}:${m.score}` : followup ? 'followup' : 'none',
       near_miss: m.verdict === 'near_miss' ? { window: m.window, name: m.name, score: m.score } : null,
       match_at: m.at, match_words: m.window ? m.window.split(' ').length : 0, words: m.words,
     })
-    this.noteNoise(userId, cls === 'ok')
+    this.noteNoise(userId, cls === 'empty' || cls === 'noise')
     if (cls !== 'ok') {
       this.qa('outcome', { id, user_id: userId, outcome: `dropped:${cls === 'empty' ? 'noise' : cls}` })
+      return
+    }
+    if (this.isEcho(text, start, end)) {
+      this.qa('outcome', { id, user_id: userId, outcome: 'dropped:echo' })
       return
     }
     const f: Fragment = { id, userId, user: this.ctx.discord.username(userId), start, end, text, nameMatched: m.verdict === 'addressed' }
@@ -679,10 +787,11 @@ export class VoiceSession {
     if (a.interrupt) this.stop('interrupt')
     const gen = this.stopGen
     // The mirror carries what was SAID: the performance tags are stripped from the chat copy only. It posts
-    // IN PARALLEL with synthesis, so the chat post never delays the first audio.
+    // IN PARALLEL with synthesis and is awaited only for this call's return value, AFTER the answer is
+    // queued: a slow or rate-limited chat post never delays the first audio.
     const spoken = stripTtsTags(text)
     const mirrorP: Promise<boolean> = this.policy.settings.mirror && !a.internal
-      ? this.ctx.discord.postText(this.channelId, `🔊 ${spoken}`).then(() => true, e => { this.error('mirror', (e as Error).message); return false })
+      ? this.ctx.discord.postText(this.channelId, fitMessage(`🔊 ${spoken}`)).then(() => true, e => { this.error('mirror', (e as Error).message); return false })
       : Promise.resolve(false)
     const voice = a.voice?.trim() || this.ctx.config.ttsVoice
     const synth = (t: string) => synthesizeStream({ fetch: this.ctx.fetch, keyFile: this.ctx.config.keyFile, model: this.ctx.config.ttsModel, voice, text: t, style })
@@ -693,10 +802,9 @@ export class VoiceSession {
       const msg = (e as Error).message
       const mirrored = await mirrorP
       this.error('tts', msg)
-      if (!mirrored && !a.internal) { try { await this.ctx.discord.postText(this.channelId, spoken) } catch {} }
+      if (!mirrored && !a.internal) { try { await this.ctx.discord.postText(this.channelId, fitMessage(spoken)) } catch {} }
       throw new Error(`TTS failed (${msg}); ${mirrored ? 'the text is already in the channel' : 'posted the text in the channel instead'}`)
     }
-    const mirrored = await mirrorP
     // voice_stop / leave happened while this was being prepared: it must not play after the stop.
     if (this.left || this.stopGen !== gen) {
       first.abort()
@@ -706,6 +814,7 @@ export class VoiceSession {
     const pb: Playback = {
       responseId: resp.responseId, tool: a.internal ? 'notice' : 'voice_speak', t0, ttsMs: first.firstAudioMs, firstAudioAt: null,
       playedMs: 0, totalMs: 0, items: chunks.length, finished: 0, interruptedBy: null, answering, written: false,
+      text: spoken, expectedMs: estimateSpeechSeconds(spoken) * 1000,
     }
     this.playbacks.set(resp.responseId, pb)
     let cancelled = false
@@ -719,6 +828,16 @@ export class VoiceSession {
     // playing), and not at all once the answer has been stopped or interrupted.
     const streams: TtsStream[] = [first]
     const cancel = () => { cancelled = true; for (const st of streams) st.abort() }
+    // A chunk that FAILS (not one we aborted) ends the answer there: the rest is not played around a hole,
+    // the playback is marked tts_error, and the error is logged once.
+    const chunkFailed = (i: number, e: unknown) => {
+      if (e instanceof TtsAborted || cancelled) return
+      this.error('tts', `chunk ${i + 1}/${chunks.length}: ${(e as Error)?.message ?? e}`)
+      if (!pb.interruptedBy) pb.interruptedBy = 'tts_error'
+      cancel()
+    }
+    const settledAt: boolean[] = chunks.map(() => false)
+    first.done.then(() => { settledAt[0] = true }, e => { settledAt[0] = true; chunkFailed(0, e) })
     let prevDone: Promise<unknown> = first.done.catch(() => {})
     chunks.forEach((c, i) => {
       let ready: Promise<TtsStream>
@@ -726,21 +845,32 @@ export class VoiceSession {
       else {
         ready = prevDone.then(() => {
           if (cancelled || pb.written) throw new TtsAborted('cancelled')
-          return synth(c).then(st => { streams.push(st); count(st); if (cancelled) st.abort(); return st })
+          return synth(c).then(st => {
+            streams.push(st); count(st)
+            st.done.then(() => { settledAt[i] = true }, e => { settledAt[i] = true; chunkFailed(i, e) })
+            if (cancelled) st.abort()
+            return st
+          })
         })
         prevDone = ready.then(st => st.done).catch(() => {})
-        ready.catch(e => { if (!(e instanceof TtsAborted) && !cancelled) this.error('tts', `chunk ${i + 1}/${chunks.length}: ${(e as Error).message}`) })
+        // Logged here, once; the item's input() then rejects with TtsAborted so the pump does not log it again.
+        ready = ready.catch(e => { chunkFailed(i, e); throw new TtsAborted('chunk failed') })
+        ready.catch(() => {})   // handled: an item dropped before its turn never awaits it
       }
       this.queue.push({
         responseId: resp.responseId, kind: 'tts', label: `tts ${i + 1}/${chunks.length}`, answering, started: false,
         input: async () => { const st = await ready; return { data: st.pcm, args: ttsArgs(st.rate) } },
         cancel,
+        pending: () => !settledAt[i] && !cancelled,
       })
     })
-    // The follow-up window comes only from SPOKEN answers to a person (never from voice_play).
-    if (answering) this.followup = { userId: answering, until: Infinity }
+    // The follow-up window is opened by onPlayerPlaying when this answer's first audio actually PLAYS — not
+    // here: queued behind a song, it would otherwise deliver everything that person says for the whole wait.
     this.pump()
-    return `queued ${chunks.length} chunk${chunks.length === 1 ? '' : 's'}, ~${estimateSpeechSeconds(spoken)} s, first audio ${first.firstAudioMs} ms${mirrored ? '; mirrored' : ''}`
+    const ahead = this.queue.filter(q => q.responseId !== resp.responseId).length + (this.current && this.current.responseId !== resp.responseId ? 1 : 0)
+    const mirrored = await mirrorP
+    return `queued ${chunks.length} chunk${chunks.length === 1 ? '' : 's'}, ~${estimateSpeechSeconds(spoken)} s, first audio ${first.firstAudioMs} ms` +
+      `${ahead ? `; ${ahead} item${ahead === 1 ? '' : 's'} ahead of it (interrupt: true to cut in)` : ''}${mirrored ? '; mirrored' : ''}`
   }
 
   async play(a: { path?: string; url?: string; volume?: number; interrupt?: boolean; inReplyTo?: string; toUserId?: string }): Promise<string> {
@@ -754,7 +884,8 @@ export class VoiceSession {
     if (hasPath) {
       const { real } = checkPlayPath(a.path!, this.ctx.config.mediaRoots, p => this.ctx.discord.assertSendable(p))
       label = basename(real)
-      item = { kind: 'file', label, started: false, input: async () => ({ data: createReadStream(real), args: playArgs(volume) }) }
+      // A seekable fd, not a pipe: an M4A/MP4 with its index at the end plays nothing from a pipe.
+      item = { kind: 'file', label, started: false, input: async () => ({ data: { fd: openSync(real, 'r') }, args: playArgs(volume, 'fd') }) }
     } else {
       // Static checks now (scheme, credentials, literal private address) so they are this call's error. The
       // download happens when the item's TURN comes, in full and with a deadline: a socket held open in the
@@ -763,7 +894,7 @@ export class VoiceSession {
       const u = checkPlayUrl(a.url!)
       label = `${u.host}${u.pathname}`
       const url = u.toString()
-      item = { kind: 'url', label, started: false, input: async () => ({ data: await this.ctx.downloadUrl(url), args: playArgs(volume) }) }
+      item = { kind: 'url', label, started: false, input: async () => ({ data: this.seekable(await this.ctx.downloadUrl(url)), args: playArgs(volume, 'fd') }) }
     }
     const resp = this.noteResponse({ tool: 'voice_play', file: label, inReplyTo: a.inReplyTo ?? null, toUserId: a.toUserId ?? null })
     if (a.interrupt) this.stop('interrupt')
@@ -772,11 +903,19 @@ export class VoiceSession {
     const answering = resp.toUserId ?? this.recentAddressed()
     this.playbacks.set(resp.responseId, {
       responseId: resp.responseId, tool: 'voice_play', t0: this.ctx.now(), ttsMs: null, firstAudioAt: null,
-      playedMs: 0, totalMs: 0, items: 1, finished: 0, interruptedBy: null, answering: null, written: false,
+      playedMs: 0, totalMs: 0, items: 1, finished: 0, interruptedBy: null, answering: null, written: false, text: null, expectedMs: null,
     })
     this.queue.push({ ...item, responseId: resp.responseId, answering })
     this.pump()
     return `queued ${label}, length unknown until played (capped at 10 min)${this.queue.length > 1 ? `; ${this.queue.length - 1} ahead of it` : ''}`
+  }
+
+  /** A downloaded file as a seekable fd: written 0600 to the private scratch dir, opened, and unlinked at once. */
+  private seekable(buf: Buffer): FdInput {
+    mkdirSync(this.ctx.scratchDir, { recursive: true, mode: 0o700 })
+    const p = join(this.ctx.scratchDir, `play-${process.pid}-${this.ctx.now()}-${Math.random().toString(36).slice(2)}`)
+    writeFileSync(p, buf, { mode: 0o600 })
+    try { return { fd: openSync(p, 'r') } } finally { try { unlinkSync(p) } catch {} }
   }
 
   /** Stop playback and clear the queue. Returns how many queued items were dropped. */
@@ -809,15 +948,17 @@ export class VoiceSession {
     if (this.current || this.queue.length === 0 || !this.conn || this.left) return
     const item = this.queue.shift()!
     this.current = item
+    // The watchdog covers PREPARING too: an input that never resolves (a stalled earlier chunk, a download
+    // that hangs) is skipped like a stream that never starts.
+    this.watch(item)
     void (async () => {
       try {
         const { data, args } = await item.input()
-        if (this.current !== item) return   // stopped while preparing
+        if (this.current !== item) { release(data); return }   // stopped or skipped while preparing
         if (Buffer.isBuffer(data) && data.length === 0) throw new Error('nothing to play')
         item.tc = transcode(this.ctx.config.ffmpegPath, args, data)
         item.tc.done.catch(e => this.error('ffmpeg', (e as Error).message))
         item.res = this.player.play(item.tc.stdout)
-        this.watch(item)
       } catch (e) {
         if (!(e instanceof TtsAborted)) this.error(item.kind === 'tts' ? 'tts' : 'play', (e as Error).message)
         if (this.current === item) { this.current = null; this.finishItem(item, null); this.pump() }
@@ -831,6 +972,8 @@ export class VoiceSession {
    */
   private watch(item: PlayItem): void {
     const startedAt = this.ctx.now()
+    // A URL is downloaded while its item is current: allow the download deadline before "did not start".
+    const startTimeout = PLAY_START_TIMEOUT_MS + (item.kind === 'url' ? PLAY_DOWNLOAD_DEADLINE_MS : 0)
     let lastMs = 0
     let lastProgressAt = startedAt
     item.watch = this.ctx.setRepeat(() => {
@@ -840,9 +983,9 @@ export class VoiceSession {
       const played = item.res ? item.res.playbackMs() : 0
       if (st === 'paused' || this.bargePaused) { lastProgressAt = now; return }
       if (played > lastMs) { lastMs = played; lastProgressAt = now; return }
-      const stalled = !item.started ? now - startedAt > PLAY_START_TIMEOUT_MS : now - lastProgressAt > PLAY_STALL_MS
+      const stalled = !item.started ? now - startedAt > startTimeout : now - lastProgressAt > PLAY_STALL_MS
       if (!stalled) return
-      this.error('play', `${item.label}: ${item.started ? `no progress for ${PLAY_STALL_MS / 1000} s` : `did not start within ${PLAY_START_TIMEOUT_MS / 1000} s`} — skipped`)
+      this.error('play', `${item.label}: ${item.started ? `no progress for ${PLAY_STALL_MS / 1000} s` : `did not start within ${startTimeout / 1000} s`} — skipped`)
       const pb = this.playbacks.get(item.responseId)
       if (pb && !pb.interruptedBy) pb.interruptedBy = 'stalled'
       try { item.cancel?.() } catch {}
@@ -864,7 +1007,14 @@ export class VoiceSession {
       pb.firstAudioAt = this.ctx.now()
       this.recentFirstAudio.push(pb.firstAudioAt - pb.t0); if (this.recentFirstAudio.length > 50) this.recentFirstAudio.shift()
     }
-    if (item.kind === 'tts' && pb?.answering) this.followup = { userId: pb.answering, until: Infinity }
+    if (item.kind === 'tts' && pb) {
+      // The follow-up window opens when a spoken answer is HEARD (it was queued until now).
+      if (pb.answering) this.followups.set(pb.answering, Infinity)
+      if (pb.text && !this.spoken.some(x => x.responseId === pb.responseId)) {
+        this.spoken.push({ responseId: pb.responseId, text: pb.text, from: this.ctx.now(), to: null })
+        if (this.spoken.length > 10) this.spoken.shift()
+      }
+    }
   }
 
   private onPlayerIdle(): void {
@@ -872,6 +1022,28 @@ export class VoiceSession {
     if (!item) return
     if (this.player.status() !== 'idle') return
     this.current = null
+    // A TTS stream that went quiet mid-answer WITHOUT finishing: the player ran out (after its 5 s allowance)
+    // and went idle. That is a cut answer, not an ended one: abort the request, drop the rest of the answer
+    // (it would wait on this stream for up to 2 minutes and then play stale), and record it.
+    if (item.kind === 'tts' && item.pending?.()) {
+      this.error('tts', `${item.label}: the stream stopped delivering audio mid-answer — the rest of the answer was dropped`)
+      const pb = this.playbacks.get(item.responseId)
+      if (pb && !pb.interruptedBy) pb.interruptedBy = 'starved'
+      try { item.cancel?.() } catch {}
+      const rest = this.queue.filter(q => q.responseId === item.responseId)
+      this.queue = this.queue.filter(q => q.responseId !== item.responseId)
+      this.finishItem(item, 'starved')
+      for (const it of rest) this.finishItem(it, 'starved')
+      this.pump()
+      return
+    }
+    // A file or download that "played" without a single frame (an unsupported or unreadable file): an error.
+    if (item.kind !== 'tts' && (!item.res || item.res.playbackMs() === 0)) {
+      this.error('play', `${item.label}: nothing played (unsupported, empty or unreadable audio)`)
+      this.finishItem(item, 'nothing_played')
+      this.pump()
+      return
+    }
     this.finishItem(item, null)
     this.pump()
   }
@@ -892,12 +1064,16 @@ export class VoiceSession {
       response_id: pb.responseId, tool: pb.tool, tts_ms: pb.ttsMs,
       first_audio_ms: pb.firstAudioAt === null ? null : Math.round(pb.firstAudioAt - pb.t0),
       played_ms: pb.playedMs, total_ms: pb.tool === 'voice_play' ? pb.playedMs : Math.round(pb.totalMs),
-      interrupted_by: pb.interruptedBy,
+      expected_ms: pb.expectedMs, interrupted_by: pb.interruptedBy,
     })
-    // The person being answered gets the follow-up window from the END of a SPOKEN answer.
-    if (pb.tool === 'voice_speak' && pb.answering && this.followup?.userId === pb.answering) {
-      this.followup = { userId: pb.answering, until: this.ctx.now() + FOLLOWUP_MS }
+    const now = this.ctx.now()
+    // The person being answered gets the follow-up window from the END of a spoken answer they HEARD.
+    if (pb.tool === 'voice_speak' && pb.answering && pb.firstAudioAt !== null && this.followups.get(pb.answering) === Infinity) {
+      this.followups.set(pb.answering, now + FOLLOWUP_MS)
     }
+    const sp = this.spoken.find(x => x.responseId === pb.responseId)
+    if (sp) sp.to = now
+    this.spoken = this.spoken.filter(x => x.to === null || now - x.to < 120_000)
   }
 
   /** Only the person being answered can barge in, after 0.4 s of continuous speech (plan §2.5). */
@@ -966,7 +1142,7 @@ export class VoiceSession {
       this.listenMode = 'off'
       this.consent = { ...c, listen: false }
       for (const u of [...this.open.values()]) { try { u.stream.destroy() } catch {} ; this.closeUtterance(u) }
-      this.planner.dropAll('dropped:left')
+      this.planner.dropAll('dropped:listening_off')
       this.qa('session', { guild: this.guildId, reason: 'listening_stopped' })
       await this.ctx.discord.postText(this.channelId, this.speakOnlyNotice()).catch(e => this.error('notice', (e as Error).message))
       return
@@ -975,22 +1151,34 @@ export class VoiceSession {
     if (c.qa && !want.qa) this.consent = { ...this.consent, qa: false }
     if (c.qaAudio && !want.qaAudio) this.consent = { ...this.consent, qaAudio: false }
     const more = (want.listen && !c.listen) || (want.qa && !this.consent.qa) || (want.qaAudio && !this.consent.qaAudio)
-    if (!more || this.renoticing) return
+    if (!more) return
+    // Speak-only, and staying so: nobody's speech is recorded, so wider logging applies without a notice —
+    // posting the listening notice would claim it is transcribing. If listening is turned on later, the full
+    // notice posts then, with these terms.
+    if (!want.listen && !this.consent.listen) { this.consent = { ...this.consent, qa: want.qa, qaAudio: want.qaAudio }; return }
+    if (this.renoticing) return
     // More: post the new notice first, then widen.
     this.renoticing = true
     const next: Consent = { listen: want.listen || this.consent.listen, qa: want.qa, qaAudio: want.qaAudio }
     try {
-      const text = this.fullNotice(next)
-      await this.ctx.discord.postText(this.channelId, text)
+      const humans = this.humansPresent()
+      const text = `${humans.map(u => `<@${u}>`).join(' ')}${humans.length ? ' ' : ''}${this.fullNotice(next)}`
+      await this.ctx.discord.postText(this.channelId, text, humans)
       if (this.left) return
       this.consent = next
       this.noticeText = text
-      const now = this.ctx.now()
-      for (const u of this.humansPresent()) this.ctx.noticeShown.set(this.noticeKey(u), now)
-      this.qa('session', { guild: this.guildId, reason: 'notice_reposted', notice: text, present: this.humansPresent(), listening: next.listen ? 'addressed' : 'off', qa_audio: next.qaAudio })
+      // Only the people who saw THIS notice are told about the wider terms; anyone told earlier under the
+      // narrower ones gets a new notice before they are captured again (noticeShownTo checks the terms).
+      for (const u of humans) this.markNoticed(u)
+      this.qa('session', { guild: this.guildId, reason: 'notice_reposted', ...this.people(humans, text), listening: next.listen ? 'addressed' : 'off', qa_audio: next.qaAudio })
       if (next.listen && !this.listening) { this.listening = true; this.listenMode = 'addressed' }
     } catch (e) {
-      this.error('notice', `policy change not applied, the new notice did not post: ${(e as Error).message}`)
+      // Retried every tick; logged at most every 10 minutes.
+      const now = this.ctx.now()
+      if (now - this.widenErrorAt >= WIDEN_ERROR_GAP_MS) {
+        this.widenErrorAt = now
+        this.error('notice', `policy change not applied, the new notice did not post: ${(e as Error).message}`)
+      }
     } finally {
       this.renoticing = false
     }
@@ -1019,8 +1207,8 @@ export class VoiceSession {
     // Notices are refreshed before they lapse, so a long session never silently stops listening to someone.
     if (this.listening) {
       for (const u of this.humansPresent()) {
-        const t = this.ctx.noticeShown.get(this.noticeKey(u))
-        if (t !== undefined && now - t > NOTICE_TTL_MS - NOTICE_REFRESH_MS) void this.renotice(u).catch(e => this.error('notice', String((e as Error)?.message ?? e)))
+        const e = this.ctx.noticeShown.get(this.noticeKey(u))
+        if (e !== undefined && now - e.at > NOTICE_TTL_MS - NOTICE_REFRESH_MS) void this.renotice(u).catch(e => this.error('notice', String((e as Error)?.message ?? e)))
       }
     }
     this.ctx.persist()
@@ -1032,14 +1220,17 @@ export class VoiceSession {
     const last = this.renoticeAt.get(userId)
     if (last !== undefined && this.ctx.now() - last < RENOTICE_MIN_GAP_MS) return
     this.renoticeAt.set(userId, this.ctx.now())
-    if (await this.ctx.discord.isBot(userId).catch(() => false)) return
+    // A lookup that fails counts as a bot (no notice, no capture) until it resolves.
+    if (await this.ctx.discord.isBot(userId).catch(() => true)) { this.renoticeAt.delete(userId); return }
     const line = this.lateNotice(userId)
     try {
       await this.ctx.discord.postText(this.channelId, line, [userId])
       if (this.left) return
-      this.ctx.noticeShown.set(this.noticeKey(userId), this.ctx.now())
-      this.qa('session', { guild: this.guildId, reason: 'late_joiner_notice', present: [userId], notice: line })
+      this.markNoticed(userId)
+      this.qa('session', { guild: this.guildId, reason: 'late_joiner_notice', ...this.people([userId], line) })
     } catch (e) {
+      // Not posted: they may try again as soon as they next speak, not in 10 minutes.
+      this.renoticeAt.delete(userId)
       this.error('notice', `notice for ${userId}: ${(e as Error).message}`)
     }
   }
@@ -1068,7 +1259,7 @@ export class VoiceSession {
     this.stop('leave')
     try { this.conn?.destroy() } catch {}
     this.conn = null
-    this.qa('session', { guild: this.guildId, reason, present: this.humansPresent() })
+    this.qa('session', { guild: this.guildId, reason, ...this.people(this.humansPresent()) })
     if (!opts.silent) this.ctx.onEnded(this, reason)
     else this.ctx.onEnded(this, `${reason}:silent`)
   }
@@ -1076,4 +1267,19 @@ export class VoiceSession {
 
 function iso(ms: number): string {
   return new Date(ms).toISOString()
+}
+
+/** A chat message cut to Discord's limit (whole UTF-16 code points). */
+export function fitMessage(text: string, max = MAX_MESSAGE_CHARS): string {
+  if (text.length <= max) return text
+  let cut = text.slice(0, max - 1)
+  if (/[\uD800-\uDBFF]$/.test(cut)) cut = cut.slice(0, -1)
+  return cut + '…'
+}
+
+/** Input prepared for an item that will not play after all: close what it holds open. */
+function release(data: Buffer | Readable | FdInput): void {
+  if (Buffer.isBuffer(data)) return
+  if (typeof (data as FdInput).fd === 'number') { try { closeSync((data as FdInput).fd) } catch {} ; return }
+  try { (data as Readable).destroy() } catch {}
 }

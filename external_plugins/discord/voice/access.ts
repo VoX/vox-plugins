@@ -68,10 +68,12 @@ export type VoicePolicy = {
   key: string
 }
 
-type AccessLike = { groups?: Record<string, GroupPolicyLike> | null; guilds?: Record<string, GroupPolicyLike> | null }
+type AccessLike = { dmPolicy?: string; groups?: Record<string, GroupPolicyLike> | null; guilds?: Record<string, GroupPolicyLike> | null }
 
 /** The voice policy for a voice channel, or null when voice is not enabled there. */
 export function resolveVoicePolicy(access: AccessLike, ref: ChannelRef): VoicePolicy | null {
+  // dmPolicy "disabled" drops EVERYTHING, guild channels included (ACCESS.md): it is the kill switch for voice too.
+  if (access.dmPolicy === 'disabled') return null
   const resolved = resolveChannelPolicy(access, ref)
   if (!resolved) return null
   const settings = parseVoiceSettings(resolved.policy.voice)

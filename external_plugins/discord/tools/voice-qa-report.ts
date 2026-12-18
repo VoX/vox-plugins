@@ -1,9 +1,14 @@
 #!/usr/bin/env bun
 /**
- * Voice QA report (plan §2.10). Reads the QA log, writes a timeline + totals + six flags. No network.
+ * Voice QA report (plan §2.10). Reads the QA log, writes a timeline + totals + nine flags. No network.
  *
  *   bun tools/voice-qa-report.ts --since 24h [--bot <name>] [--channel <id>] [--redact] [--flagged|--addressed]
  *                                [--tz America/New_York] [--out <file>] [--dir <qa dir>] [--owner <id>] [--stdout]
+ *   bun tools/voice-qa-report.ts --prune [--bot <name>|--dir <qa dir>] [--days 30] [--audio-days 7]
+ *
+ * --prune   apply retention NOW and exit: records and saved reports older than --days (default
+ *           $DISCORD_VOICE_QA_DAYS, else 30), audio older than --audio-days (default $DISCORD_VOICE_QA_AUDIO_DAYS,
+ *           else 7). Needs no DISCORD_VOICE: run it from a timer when voice is off, or before deleting the dir.
  *
  * --since   24h / 7d / 90m, or an ISO time (default 24h)
  * --dir     the QA dir (default $DISCORD_VOICE_QA_DIR, else ~/.local/state/claude-voice/<bot>)
@@ -22,7 +27,7 @@ import { chmodSync, mkdirSync, writeFileSync } from 'fs'
 import { homedir } from 'os'
 import { dirname, join, resolve } from 'path'
 import { existsSync } from 'fs'
-import { readQaRecords, readOrCreateSalt, QA_FILE } from '../voice/qa'
+import { readQaRecords, readOrCreateSalt, QaLog, QA_FILE } from '../voice/qa'
 import { buildReport, computeFlags } from '../voice/report'
 import { gitWorkTreeOf } from '../voice/config'
 
@@ -50,6 +55,14 @@ if (import.meta.main) {
   if (flag('flagged') && flag('addressed')) die('--flagged and --addressed are separate views; pick one')
   const file = join(dir, QA_FILE)
   if (!existsSync(file)) die(`no QA log at ${file} — wrong bot or dir? (pass --bot <name> or --dir <path>; BOT_SESSION_NAME is only set under systemd)`)
+  if (flag('prune')) {
+    const int = (v: string | undefined, d: number, lo: number, hi: number) => { const n = Number(v); return v !== undefined && Number.isInteger(n) && n >= lo && n <= hi ? n : d }
+    const days = int(opt('days') ?? process.env.DISCORD_VOICE_QA_DAYS, 30, 1, 365)
+    const audioDays = int(opt('audio-days') ?? process.env.DISCORD_VOICE_QA_AUDIO_DAYS, 7, 1, 30)
+    const r = await new QaLog({ dir, days, audioDays }).prune()
+    process.stdout.write(`pruned ${r.records} record${r.records === 1 ? '' : 's'}, ${r.audio} audio file${r.audio === 1 ? '' : 's'}, ${r.reports} report${r.reports === 1 ? '' : 's'} in ${dir} (kept ${days} days, audio ${audioDays})\n`)
+    process.exit(0)
+  }
   const tz = opt('tz')
   if (tz) { try { new Intl.DateTimeFormat('en', { timeZone: tz }) } catch { die(`unknown time zone ${JSON.stringify(tz)}`) } }
   const records = readQaRecords(file)

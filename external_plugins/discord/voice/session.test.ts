@@ -380,12 +380,17 @@ describe('opt-out', () => {
     const msg = await x.rt.slash(A, 'forget', GUILD)
     expect(msg).toContain(`deleted ${aRecords.length} QA records`)
     expect(msg).toContain('Claude session history')
-    expect(x.qa().length).toBe(before - aRecords.length)
+    // ...plus one count-only tombstone saying a forget happened (and nothing about whose).
+    expect(x.qa().length).toBe(before - aRecords.length + 1)
+    expect(x.kinds('forget')).toEqual([expect.objectContaining({ records: aRecords.length })])
+    expect(JSON.stringify(x.kinds('forget'))).not.toContain(A)
     expect(x.qa().some(r => r.user_id === B)).toBe(true)
     expect(await x.rt.slash(A, 'optin', GUILD)).toContain("weren't opted out")
     await x.rt.slash(B, 'optout', GUILD)
     expect(await x.rt.slash(B, 'status', GUILD)).toContain('OPTED OUT')
-    expect(JSON.parse(readFileSync(join(x.config.qaDir, 'optouts.json'), 'utf8'))).toEqual([B])
+    // Opt-outs live in the voice STATE dir, not the QA dir: deleting transcripts never deletes who opted out.
+    expect(existsSync(join(x.config.qaDir, 'optouts.json'))).toBe(false)
+    expect(JSON.parse(readFileSync((x.rt as any).optoutFile, 'utf8'))).toEqual([B])
   })
 })
 

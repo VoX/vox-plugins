@@ -16,7 +16,7 @@ function harness(opts: { busy?: (u: string, from: number, to: number) => boolean
     clearTimer: t => { timers = timers.filter(x => x.id !== t) },
     speakerBusy: (u, from, to) => state.busy(u, from, to),
     dunk: () => state.dunk,
-    followup: () => state.followup,
+    followup: (u: string) => (state.followup && state.followup.userId === u ? state.followup.until : null),
     deliver: async g => { deliveries.push(g); return opts.deliverOk ?? true },
     outcome: (id, o) => { outcomes.push([id, o]) },
   })

@@ -6,13 +6,13 @@
  * the daily cap, the QA log and its retention, the restart/rejoin marker, the turn observer and the digest.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { QaLog } from './qa'
 import { VoiceIdAllocator, voiceIdChannel } from './ids'
 import { resolveVoicePolicy } from './access'
 import { ensureQaDir, type VoiceConfig } from './config'
-import { VoiceSession, type SessionCtx, type SttJob } from './session'
+import { VoiceSession, type NoticeEntry, type SessionCtx, type SttJob } from './session'
 import { VOICE_TOOL_DEFS, VOICE_TOOL_NAMES } from './tools'
 import { TurnObserver } from './turns'
 import { buildDigest } from './report'
@@ -25,6 +25,8 @@ export const STT_CONCURRENCY = 3
 export const USER_CAP_SHARE = 0.4
 /** Inbound text messages are remembered this long, so the request that led to a join is in the QA log. */
 export const INBOUND_MEMORY_MS = 120_000
+/** One person's /voice forget rewrites the whole log: at most once per this long. */
+export const FORGET_COOLDOWN_MS = 10 * 60_000
 export const REJOIN_MAX_AGE_MS = 10 * 60_000
 export const REJOIN_COOLDOWN_MS = 30 * 60_000
 
@@ -47,7 +49,7 @@ export type RuntimeDeps = {
   lib: VoiceLib
   discord: DiscordSide
   fetch: FetchLike
-  /** Where voice.json (the rejoin marker) lives. Defaults to the QA dir: outside every git work tree. */
+  /** Where voice.json (the rejoin marker) and optouts.json live. Defaults to config.stateDir (outside every git work tree). */
   stateDir?: string
   presenceFile: string | null
   /** voice_play URL download (tests inject one; the default fetches with the connect-time address check). */
@@ -86,7 +88,11 @@ export class VoiceRuntime {
   private uttSeq = 0
   private respSeq = 0
   private optouts = new Set<string>()
-  private noticeShown = new Map<string, number>()
+  private noticeShown = new Map<string, NoticeEntry>()
+  /** Set when optouts.json could not be read: nobody is listened to until the owner fixes it. */
+  private optoutsBroken: string | null = null
+  private forgetAt = new Map<string, number>()
+  private stateDirPath: string
   private sttQueue: SttJob[] = []
   private sttRunning = 0
   private usage: Usage
@@ -104,13 +110,38 @@ export class VoiceRuntime {
     this.timers = deps.timers ?? realTimers
     const dir = ensureQaDir(deps.config.qaDir)
     this.qa = new QaLog({ dir, days: deps.config.qaDays, audioDays: deps.config.qaAudioDays, now: this.now, onError: deps.log })
-    // NOT the bot's channel state dir: for tinyclaw that is inside a git work tree (plan §1).
-    this.stateFile = join(deps.stateDir ?? dir, 'voice.json')
-    this.optoutFile = join(dir, 'optouts.json')
+    // NOT the bot's channel state dir (inside a git work tree for tinyclaw, plan §1), and NOT the QA dir:
+    // deleting transcripts must never delete who opted out.
+    this.stateDirPath = ensureQaDir(deps.stateDir ?? deps.config.stateDir, 'state', 'DISCORD_VOICE_STATE_DIR')
+    this.stateFile = join(this.stateDirPath, 'voice.json')
+    this.optoutFile = join(this.stateDirPath, 'optouts.json')
     this.usageFile = join(dir, 'usage.json')
-    try { for (const u of JSON.parse(readFileSync(this.optoutFile, 'utf8')) as string[]) if (typeof u === 'string') this.optouts.add(u) } catch { /* none yet */ }
+    this.loadOptouts(join(dir, 'optouts.json'))
     this.usage = this.readUsage()
     this.turns = deps.presenceFile ? new TurnObserver(deps.presenceFile, () => deps.discord.health().quota_alarm, this.now) : null
+  }
+
+  /**
+   * Opt-outs FAIL CLOSED. A file that exists but does not parse is moved to optouts.json.corrupt and, while
+   * that file exists, nobody is listened to (joins are speak-only) — the owner recovers the ids and deletes it.
+   * An opt-out file left in the QA dir by an older version is migrated.
+   */
+  private loadOptouts(legacy: string): void {
+    const corrupt = `${this.optoutFile}.corrupt`
+    if (!existsSync(this.optoutFile) && existsSync(legacy)) { try { copyFileSync(legacy, this.optoutFile) } catch (e) { this.deps.log(`voice: migrating opt-outs failed: ${(e as Error).message}`) } }
+    if (existsSync(this.optoutFile)) {
+      try {
+        const list = JSON.parse(readFileSync(this.optoutFile, 'utf8')) as unknown
+        if (!Array.isArray(list) || !list.every(u => typeof u === 'string')) throw new Error('not a list of user ids')
+        for (const u of list as string[]) this.optouts.add(u)
+      } catch (e) {
+        const msg = `voice: ${this.optoutFile} is unreadable (${(e as Error).message}); moved to ${corrupt}. NOT LISTENING anywhere until the owner restores the opt-outs and deletes that file.`
+        try { if (!existsSync(corrupt)) renameSync(this.optoutFile, corrupt) } catch {}
+        this.deps.log(msg)
+        this.qa.write('error', { component: 'optouts', code: msg })
+      }
+    }
+    if (existsSync(corrupt)) this.optoutsBroken = `opt-outs could not be read (${corrupt} exists); not listening until the owner fixes it`
   }
 
   // ── tools ─────────────────────────────────────────────────────────────────────────────────────────
@@ -200,7 +231,7 @@ export class VoiceRuntime {
     }
     if (policy.settings.context) this.deps.log('voice: voice.context is set but context lines are not built (decision 4: off); ignoring')
     const wantsListen = policy.settings.deliver === 'addressed'
-    const listen = wantsListen && this.keyConfigured()
+    const listen = wantsListen && this.keyConfigured() && !this.optoutsBroken
     const s = new VoiceSession(this.ctx(), { guildId: info.guildId, channelId, name: info.name }, policy)
     this.sessions.set(info.guildId, s)
     // The text that asked for this join (it arrived before any session existed) goes into the log now, so
@@ -208,9 +239,19 @@ export class VoiceRuntime {
     const cutoff = this.now() - INBOUND_MEMORY_MS
     for (const i of this.recentInbound) if (i.at >= cutoff) this.qa.write('inbound', { chat_id: i.chat_id, at: new Date(i.at).toISOString() })
     this.recentInbound = []
-    const out = await s.start(info.adapterCreator, { listen, reason })
+    let out: string
+    try {
+      out = await s.start(info.adapterCreator, { listen, reason })
+    } catch (e) {
+      // Whatever went wrong, no half-joined session stays behind ("already in", "not connected").
+      if (!s.left) await s.leave('join_failed', { silent: true }).catch(() => {})
+      if (this.sessions.get(info.guildId) === s) this.sessions.delete(info.guildId)
+      this.persist()
+      throw e
+    }
     this.turns?.start(r => this.qa.write('turn', r), this.timers)   // idempotent
-    return wantsListen && !listen ? `${out}\n(not listening: no Gemini key file — set DISCORD_VOICE_KEY_FILE)` : out
+    if (wantsListen && !listen) out += `\n(not listening: ${this.optoutsBroken ?? 'no Gemini key file — set DISCORD_VOICE_KEY_FILE'})`
+    return out
   }
 
   private ctx(): SessionCtx {
@@ -233,6 +274,7 @@ export class VoiceRuntime {
       uttId: () => `u_${this.ids.boot}_${++this.uttSeq}`,
       respId: () => `r_${this.ids.boot}_${++this.respSeq}`,
       noticeShown: this.noticeShown,
+      scratchDir: join(this.stateDirPath, 'tmp'),
       deliveryHealth: () => ({ ...this.deps.discord.health(), ...(this.turns?.health() ?? { turn_running: null, last_stop_at: null }) }),
       voiceEvent: (ch, kind, text) => this.voiceEvent(ch, kind, text),
       onEnded: (s, reason) => this.onEnded(s, reason),
@@ -329,7 +371,18 @@ export class VoiceRuntime {
       case 'optin':
         return this.optin(userId) ? 'opted back in: speech in a voice channel I am in is transcribed again, after the notice.' : "you weren't opted out."
       case 'forget': {
+        // One rewrite of the whole log per person per 10 minutes is plenty; it also caps what anyone can make
+        // the bot do by spamming the command.
+        const last = this.forgetAt.get(userId)
+        if (last !== undefined && this.now() - last < FORGET_COOLDOWN_MS) {
+          return `you ran /voice forget ${Math.max(1, Math.round((this.now() - last) / 60_000))} min ago; try again in ${Math.ceil((FORGET_COOLDOWN_MS - (this.now() - last)) / 60_000)} min.`
+        }
+        this.forgetAt.set(userId, this.now())
         const r = await this.qa.forget(userId)
+        // The daily-cap bookkeeping names them too.
+        if (this.usage.by_user && userId in this.usage.by_user) { delete this.usage.by_user[userId]; this.writeJson(this.usageFile, this.usage) }
+        // A trace that a forget happened — counts only, never who.
+        this.qa.write('forget', { records: r.records, scrubbed: r.scrubbed, audio: r.audio, reports: r.reports })
         return `deleted ${r.records} QA record${r.records === 1 ? '' : 's'} and ${r.audio} audio file${r.audio === 1 ? '' : 's'} about you, ` +
           `removed your id from ${r.scrubbed} other record${r.scrubbed === 1 ? '' : 's'}, and deleted ${r.reports} saved QA report${r.reports === 1 ? '' : 's'}. ` +
           "Anything you said TO the bot that was delivered to it is also in its Claude session history and that history's backups, which /voice forget cannot reach."
@@ -416,14 +469,14 @@ export class VoiceRuntime {
   /** Called once the gateway is ready: retention, the digest, and the restart rejoin rule. */
   async onReady(): Promise<void> {
     // A failing prune (unwritable dir) is logged and retried daily; it must not stop the rejoin rule below.
-    const prune = () => {
+    const prune = async () => {
       try {
-        const pr = this.qa.prune()
+        const pr = await this.qa.prune()
         if (pr.records || pr.audio || pr.reports) this.deps.log(`voice QA prune: ${pr.records} records, ${pr.audio} audio files, ${pr.reports} reports`)
       } catch (e) { this.deps.log(`voice QA prune failed: ${(e as Error).message}`) }
     }
-    prune()
-    this.repeats.push(this.timers.setRepeat(prune, 24 * 3_600_000))
+    void prune()
+    this.repeats.push(this.timers.setRepeat(() => { void prune() }, 24 * 3_600_000))
     if (this.config.digest) this.repeats.push(this.timers.setRepeat(() => { void this.maybeDigest().catch(e => this.deps.log(`voice digest: ${e}`)) }, 15 * 60_000))
     const st = this.readState()
     const entries = Object.entries(st.connections ?? {})
@@ -456,7 +509,7 @@ export class VoiceRuntime {
     this.usage.digest_started ??= day
     const started = Date.parse(`${this.usage.digest_started}T00:00:00Z`)
     if (this.now() - started > this.config.digestDays * 86_400_000) return false
-    const text = buildDigest(this.qa.readAll(), this.now() - 86_400_000, this.now())
+    const text = buildDigest(await this.qa.recordsSince(this.now() - 86_400_000), this.now() - 86_400_000, this.now())
     const ok = await this.deps.discord.dmOwner(text)
     if (ok) { this.usage.last_digest = day; this.writeJson(this.usageFile, this.usage) }
     return ok
