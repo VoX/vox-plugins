@@ -199,6 +199,12 @@ describe('report: review fixes', () => {
       expect(computeFlags(r, opts).flags).toEqual([])
     }
   })
+  test('flag 9 fires on a system-caused end even when most of it played (starved / tts_error / stalled)', () => {
+    for (const by of ['starved', 'tts_error', 'stalled']) {
+      const recs = clean().map(r => (r.kind === 'playback' ? { ...r, played_ms: 800, total_ms: 900, interrupted_by: by } : r))
+      expect(computeFlags(recs, opts).flags.map(f => f.flag)).toEqual([9])
+    }
+  })
   test('M15: an answer never heard (no first audio) or cut to < 50% is flagged and not counted as answered', () => {
     const never = clean().map(r => (r.kind === 'playback' ? { ...r, first_audio_ms: null, played_ms: 0 } : r))
     expect(computeFlags(never, opts).flags.map(f => f.flag)).toEqual([9])
@@ -207,6 +213,17 @@ describe('report: review fixes', () => {
     expect(computeFlags(cut, opts).flags.map(f => f.flag)).toEqual([9])
     const bargedByAsker = clean().map(r => (r.kind === 'response' ? { ...r, to_user_id: ALICE } : r.kind === 'playback' ? { ...r, played_ms: 200, total_ms: 900, interrupted_by: ALICE } : r))
     expect(computeFlags(bargedByAsker, opts).flags).toEqual([])
+  })
+  test('flag 5 and latency are measured from the fragment that NAMED the bot, not the last merged one', () => {
+    // u1 names the bot and ends at 10 s; u2 (merged chatter) ends at 14 s; first audio at 32 s.
+    const recs = clean().map(r => {
+      if (r.kind === 'delivery') return { ...r, utterance_ids: ['u1', 'u2'] }
+      if (r.kind === 'playback') return { ...r, first_audio_ms: 16_000 }
+      if (r.kind === 'transcript' && r.id === 'u2') return { ...r, addressed: 'none' }
+      if (r.kind === 'utterance' && r.id === 'u2') return { ...r, start: at(12), end: at(14) }
+      return r
+    })
+    expect(computeFlags(recs, opts).flags.map(f => f.flag)).toContain(5)
   })
   test('latency is measured from the LAST AUDIO PACKET, not from the utterance close', () => {
     const recs = clean().map(r => (r.kind === 'utterance' && r.id === 'u1' ? { ...r, last_packet: at(9.2) } : r))

@@ -102,6 +102,12 @@ function firstAudioAt(m: Model, resp: QaRecord): number | null {
   return fa === null ? null : t(resp) + fa
 }
 
+/** The utterance a delivery answers to: the first that named the bot, else (a follow-up) the last. */
+function askingUtterance(m: Model, d: QaRecord): QaRecord | undefined {
+  const utts = ((d.utterance_ids as string[] | undefined) ?? []).map(id => m.utt.get(id)).filter((u): u is QaRecord => !!u)
+  return utts.find(u => s(m.transcript.get(s(u.id))?.addressed).startsWith('name:')) ?? utts.at(-1)
+}
+
 function responseFor(m: Model, deliveryId: string): QaRecord | undefined {
   return m.responses.find(r => r.in_reply_to === deliveryId)
 }
@@ -116,6 +122,9 @@ function wasAddressed(m: Model, id: string): boolean {
 
 const VOICE_TOOLS = new Set(['voice_speak', 'voice_play'])
 
+/** Ends that are the system's fault, never the listener's: the answer was cut whatever the lengths say. */
+const BROKEN_ENDS = new Set(['starved', 'tts_error', 'stalled', 'nothing_played'])
+
 /** A voice answer nobody heard (no first audio), or heard less than half of without them interrupting it. */
 function inaudible(m: Model, r: QaRecord): string | null {
   if (!VOICE_TOOLS.has(s(r.tool))) return null
@@ -124,6 +133,10 @@ function inaudible(m: Model, r: QaRecord): string | null {
   if (n(pb.first_audio_ms) === null) return 'never audible (playback never started)'
   const played = n(pb.played_ms) ?? 0, total = n(pb.total_ms) ?? 0
   const by = s(pb.interrupted_by)
+  if (played === 0) return `never audible (0 ms played${by ? `, ${by}` : ''})`
+  if (BROKEN_ENDS.has(by)) return `cut short (${(played / 1000).toFixed(1)} s played, ${by})`
+  // Audio played but no part of it finished downloading: the stream died under it.
+  if (total === 0) return `cut short (${(played / 1000).toFixed(1)} s played, the stream never finished)`
   const byListener = by !== '' && by.startsWith(s(r.to_user_id) || '\u0000')
   if (total > 0 && played < total / 2 && !byListener) return `cut short (${(played / 1000).toFixed(1)} of ${(total / 1000).toFixed(1)} s${by ? `, ${by}` : ''})`
   return null
@@ -205,16 +218,18 @@ export function computeFlags(all: QaRecord[], o: ReportOptions): { flags: Flag[]
   }
   if (unprompted.length) flags.push({ flag: 4, name: 'unprompted', ids: unprompted, detail: 'spoke or played with no voice delivery and no inbound message anywhere in the previous 120 s' })
 
-  // 5. Slow: > 20 s from the end of the speech (last audio packet) to the first audio of its answer.
+  // 5. Slow: > 20 s from the end of the speech that ASKED (the fragment that named the bot; for a follow-up,
+  // the last one) to the first audio of its answer. Measuring from the last merged fragment would hide a
+  // question held while the speaker kept talking.
   const slow: string[] = []
   for (const d of m.deliveries) {
     if (!m.inChannel(m.deliveryChannel(d))) continue
     const resp = responseFor(m, s(d.delivery_id))
     if (!resp) continue
     const fa = firstAudioAt(m, resp)
-    const lastUtt = ((d.utterance_ids as string[] | undefined) ?? []).map(id => m.utt.get(id)).filter(Boolean).at(-1)
-    if (fa === null || !lastUtt) continue
-    if (fa - speechEnd(lastUtt) > SLOW_MS) slow.push(s(d.delivery_id))
+    const asked = askingUtterance(m, d)
+    if (fa === null || !asked) continue
+    if (fa - speechEnd(asked) > SLOW_MS) slow.push(s(d.delivery_id))
   }
   if (slow.length) flags.push({ flag: 5, name: 'slow', ids: slow, detail: 'more than 20 s from end of speech to first audio' })
 
@@ -309,8 +324,8 @@ export function buildReport(all: QaRecord[], o: ReportOptions): string {
   for (const d of answered) {
     const resp = responseFor(m, s(d.delivery_id))!
     const fa = firstAudioAt(m, resp)
-    const lastUtt = ((d.utterance_ids as string[] | undefined) ?? []).map(id => m.utt.get(id)).filter(Boolean).at(-1)
-    if (fa !== null && lastUtt) latencies.push(fa - speechEnd(lastUtt))
+    const asked = askingUtterance(m, d)
+    if (fa !== null && asked) latencies.push(fa - speechEnd(asked))
   }
   const stt = trs.map(tr => n(tr.stt_ms)).filter((x): x is number => x !== null)
   const drops = new Map<string, number>()
@@ -359,7 +374,7 @@ export function buildReport(all: QaRecord[], o: ReportOptions): string {
       const pb = m.playback.get(rid)
       const fa = firstAudioAt(m, r)
       const d = r.in_reply_to ? m.deliveries.find(x => x.delivery_id === r.in_reply_to) : undefined
-      const lastUtt = d ? ((d.utterance_ids as string[] | undefined) ?? []).map(id => m.utt.get(id)).filter(Boolean).at(-1) : undefined
+      const lastUtt = d ? askingUtterance(m, d) : undefined
       const tr = lastUtt ? m.transcript.get(s(lastUtt.id)) : undefined
       // Per-answer breakdown: STT, delivery → answer (the Claude turn), answer → first audio (TTS).
       const breakdown = d && lastUtt ? ` [stt ${n(tr?.stt_ms) ?? '?'} ms, claude ${((t(r) - t(d)) / 1000).toFixed(1)} s${fa !== null ? `, tts ${((fa - t(r)) / 1000).toFixed(1)} s, total ${((fa - speechEnd(lastUtt)) / 1000).toFixed(1)} s` : ''}]` : ''
