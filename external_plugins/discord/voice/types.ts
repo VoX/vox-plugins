@@ -10,6 +10,7 @@
 import type { Readable } from 'stream'
 import type { GroupPolicyLike } from '../lib'
 import type { DunkLike } from './access'
+import type { Effects } from './effects'
 import type { PacketDecoder } from './vad'
 
 export type ConnStatus = 'signalling' | 'connecting' | 'ready' | 'disconnected' | 'destroyed'
@@ -45,8 +46,8 @@ export interface VResource {
   playbackMs(): number
 }
 
-/** How a sound is played; both can change while it plays. */
-export type Mix = { volume: number; speed: number }
+/** How a sound is played; all of it can change while it plays. */
+export type Mix = { volume: number; speed: number; effects?: Effects }
 
 /** One track of the mixer. */
 export interface VPlayer {

@@ -131,9 +131,12 @@ reviewed decisions and the Phase 0 results are in [PLAN-voice-channels.md](./PLA
 | `voice_leave` | Leave (optional `guild_id`). |
 | `voice_status` | Connections, who is present, listening mode, what it is saying and playing, latencies, recent errors, minutes transcribed today. |
 | `voice_speak` | Say something (Gemini TTS, streamed). `text` ≤ 2000 chars with `<sigh>`/`<short pause>`-style tags and CAPS for stress; `style` = one short phrase; `to_user_id`, `in_reply_to`, `interrupt` (drops what it is still saying). Mirrors the words into the text chat. An `in_reply_to` from a channel the bot has since left is refused, never spoken elsewhere. |
-| `voice_play` | Play a file under the voice media roots, or an https URL (public address at connect time, https-only redirects, ≤ 25 MB, downloaded in full when its turn comes, 60 s deadline). `volume` 0-2, `speed` 0.5-2 (pitch kept), capped at 10 minutes of audio. It plays under the bot's voice; sounds queue one after another, and `interrupt` replaces the one playing. A queued item that does not start in 15 s or stalls for 10 s is skipped. |
-| `voice_adjust` | Change the `volume` and/or `speed` of the sound playing now, from the next 20 ms on, without restarting it. Absolute values. Queued sounds keep their own. |
-| `voice_stop` | Stop and clear the queue: `what` is `speech`, `sounds` or `all` (default). |
+| `voice_play` | Play a file under the voice media roots, or an https URL (public address at connect time, https-only redirects, ≤ 25 MB, downloaded in full when its turn comes, 60 s deadline). `volume` 0-2, `speed` 0.5-2 (pitch kept), `effects`, capped at 10 minutes of audio. `next: true` puts it first in the queue. It plays under the bot's voice; sounds queue one after another, and `interrupt` replaces the one playing. A queued item that does not start in 15 s or stalls for 10 s is skipped. |
+| `voice_adjust` | Change the `volume`, `speed` and/or `effects` of the sound playing now, from the next 20 ms on, without restarting it. Absolute values. Queued sounds keep their own. |
+| `voice_stop` | Stop and clear the queue: `what` is `speech`, `sounds` or `all` (default). `sound` skips: it ends only the sound playing now. |
+
+**Effects** (`effects: {"reverb": 0.3}`, any together, 0 = off): `pitch` -12 to 12 semitones, `bass` and `treble` -1 to 1, `reverb`,
+`echo`, `muffle`, `distort` and `spin` 0 to 1. A reverb or echo rings on after the sound ends (5 s at most).
 
 **Two tracks.** What the bot says and what it plays are mixed into one stream (`voice/mixer.ts`), so it talks over a sound
 and each starts, queues and stops on its own. People talking never pause a sound: whoever does not want it can turn the
@@ -403,6 +406,12 @@ portal; if Discord refuses, the error says so and a prefix `query` works
 without it.
 
 ## Changelog
+
+### 0.9.11 (2026-12-19): effects, and a queue that does not wait
+
+- `effects` on `voice_play` and `voice_adjust` (`voice/effects.ts`), all of them live.
+- The next queued sound is downloaded and started up while the current one plays, so it follows without a gap.
+  `voice_status` names what is queued, `next: true` jumps the queue, `voice_stop` with `what: "sound"` skips.
 
 ### 0.9.10 (2026-12-18): volume and speed while it plays
 

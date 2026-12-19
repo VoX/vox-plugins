@@ -10,6 +10,7 @@
 
 import { Readable } from 'stream'
 import type { FrameEncoder } from './opus'
+import { Rack } from './effects'
 import { FRAME, PcmReader } from './pcm'
 import type { Mix, VPlayer, VResource } from './types'
 
@@ -35,7 +36,7 @@ export interface MixOut {
 }
 
 /** `gain`: the volume the last frame ended on; the next one slides from it to `mix.volume`, so a change never clicks. */
-type Take = { src: Readable; pcm: PcmReader; mix: Mix; gain: number; ended: boolean; started: boolean; frames: number; missed: number }
+type Take = { src: Readable; pcm: PcmReader; rack: Rack; mix: Mix; gain: number; ended: boolean; started: boolean; frames: number; missed: number }
 
 class Track implements VPlayer {
   take: Take | null = null
@@ -46,7 +47,7 @@ class Track implements VPlayer {
 
   play(pcm: Readable, mix: Mix = { volume: 1, speed: 1 }): VResource {
     this.drop()
-    const t: Take = { src: pcm, pcm: new PcmReader(), mix, gain: mix.volume, ended: false, started: false, frames: 0, missed: 0 }
+    const t: Take = { src: pcm, pcm: new PcmReader(), rack: new Rack(), mix, gain: mix.volume, ended: false, started: false, frames: 0, missed: 0 }
     this.take = t
     const end = () => {
       if (t.ended) return
@@ -87,25 +88,30 @@ class Track implements VPlayer {
   /** Something to mix now, or a started track whose next audio is late. */
   audible(): boolean {
     const t = this.take
-    return t !== null && (t.started || t.pcm.ready(t.mix.speed) || (t.ended && t.pcm.left() > 0))
+    return t !== null && (t.started || t.pcm.ready(t.mix.speed, t.mix.effects?.pitch) || (t.ended && t.pcm.left() > 0))
   }
 
   /** Add this track's next frame to `acc`. What that sets off (started, over) goes to `after`, to run once the frame is out. */
   mix(acc: Int32Array, frame: Float32Array, after: Array<() => void>): void {
     const t = this.take
     if (!t) return
-    if (!t.pcm.ready(t.mix.speed) && !t.ended) {
+    const fx = t.mix.effects
+    if (!t.pcm.ready(t.mix.speed, fx?.pitch) && !t.ended) {
       if (t.started && ++t.missed >= MAX_MISSED_FRAMES) after.push(() => this.finish(t))
       return
     }
-    t.pcm.next(t.mix.speed, frame)
+    const real = t.pcm.left() > 0
+    if (real) t.pcm.next(t.mix.speed, frame, fx?.pitch)
+    else frame.fill(0)
+    t.rack.run(frame, fx)
     const g = t.gain, slide = (t.mix.volume - g) / FRAME
     for (let i = 0; i < acc.length; i++) acc[i] = acc[i]! + Math.round(frame[i]! * (g + slide * ((i >> 1) + 1)))
     t.gain = t.mix.volume
-    t.frames++; t.missed = 0
+    if (real) t.frames++
+    t.missed = 0
     if (!t.started) { t.started = true; after.push(() => { if (this.take === t) for (const cb of this.playing) cb() }) }
     if (t.pcm.left() < READ_AGAIN && t.src.isPaused()) t.src.resume()
-    if (t.ended && t.pcm.left() === 0) after.push(() => this.finish(t))
+    if (t.ended && t.pcm.left() === 0 && !t.rack.rings(fx)) after.push(() => this.finish(t))
   }
 
   private finish(t: Take): void {

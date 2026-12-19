@@ -566,7 +566,7 @@ describe('speaking, linking, barge-in', () => {
     for (let i = 0; i < 250; i++) { x.lib.conn.packet(A); x.lib.sounds.played += 20; x.lib.player.played += 20; await x.clock.advance(20) }
     expect([x.lib.player.status(), x.lib.sounds.status()]).toEqual(['idle', 'playing'])
     expect(await x.rt.callTool('voice_play', { path: song(x) })).toContain('1 ahead of it')
-    expect(x.rt.status()).toContain('saying: (nothing); playing: song.wav at volume 1, speed 1 (+1 queued)')
+    expect(x.rt.status()).toContain('saying: (nothing); playing: song.wav at volume 1, speed 1 (+1 queued: song.wav)')
   })
 
   test('voice_stop what: speech, sounds, or both; interrupt replaces only its own track', async () => {
@@ -601,13 +601,72 @@ describe('speaking, linking, barge-in', () => {
     await flush(); x.lib.sounds.startPlaying()
     expect(await adjust({ volume: 0.1 })).toBe('song.wav: volume 0.2 → 0.1, speed 1')
     expect(await adjust({ speed: 9 })).toBe('song.wav: volume 0.1, speed 1 → 2')
-    expect(x.rt.status()).toContain('playing: song.wav at volume 0.1, speed 2 (+1 queued)')
+    expect(x.rt.status()).toContain('playing: song.wav at volume 0.1, speed 2 (+1 queued: song.wav)')
     expect([x.lib.sounds.plays.length, x.lib.sounds.stops]).toEqual([1, 0])
     expect(x.lib.sounds.mixes).toEqual([{ volume: 0.2, speed: 1 }, { volume: 0.1, speed: 1 }, { volume: 0.1, speed: 2 }])
-    await expect(adjust({})).rejects.toThrow('pass volume, speed or both')
+    await expect(adjust({})).rejects.toThrow('pass volume, speed or effects')
     await expect(adjust({ speed: 'fast' })).rejects.toThrow('speed must be a number 0.5-2')
     x.lib.sounds.finishPlaying(500); await flush(); await flush()
     expect(x.lib.sounds.mixes.at(-1)).toEqual({ volume: 0.7, speed: 1.5 })
+  })
+
+  test('effects: set at the start, changed one at a time while it plays, 0 = off, said in the status', async () => {
+    const x = await joined(), call = (n: string, a: Record<string, unknown>) => x.rt.callTool(n, a)
+    await call('voice_play', { path: song(x), effects: { reverb: 0.3, echo: 0 } })
+    await flush(); x.lib.sounds.startPlaying()
+    expect(x.lib.sounds.mixes.at(-1)).toEqual({ volume: 1, speed: 1, effects: { reverb: 0.3 } })
+    expect(await call('voice_adjust', { speed: 0.85, effects: { pitch: -3 } })).toBe('song.wav: volume 1, speed 1 → 0.85, reverb 0.3 → pitch -3, reverb 0.3')
+    expect(x.rt.status()).toContain('song.wav at volume 1, speed 0.85, pitch -3, reverb 0.3')
+    expect(await call('voice_adjust', { effects: { reverb: 0, pitch: 0 } })).toContain('pitch -3, reverb 0.3 → no effects')
+    expect(x.lib.sounds.mixes.at(-1)).toEqual({ volume: 1, speed: 0.85 })
+    for (const [e, why] of [[{ wobble: 1 }, 'no effect called "wobble"; there are pitch, reverb'], [{ reverb: 'lots' }, 'reverb must be a number 0 to 1'], [{ constructor: 1 }, 'no effect called'], ['reverb', 'must be an object']] as const)
+      await expect(call('voice_adjust', { effects: e })).rejects.toThrow(why)
+  })
+
+  test('a queue: in order, its names in the status, next: true jumps it, what: "sound" skips one', async () => {
+    const x = await joined(), root = x.config.mediaRoots[0]!, call = (n: string, a: Record<string, unknown>) => x.rt.callTool(n, a)
+    const wav = (n: string) => { writeFileSync(join(root, n), readFileSync(song(x))); return join(root, n) }
+    const up = async () => { for (let i = 0; i < 30 && x.lib.sounds.status() !== 'buffering'; i++) await new Promise(r => setTimeout(r, 5)); x.lib.sounds.startPlaying() }
+    const playing = () => /playing: (.*)/.exec(x.rt.status())![1]!.replace(/ at volume 1, speed 1/, '')
+    await call('voice_play', { path: wav('a.wav') }); await up()
+    expect(await call('voice_play', { path: wav('b.wav') })).toStartWith('queued b.wav')
+    expect(await call('voice_play', { path: wav('c.wav') })).toContain('2 ahead of it')
+    expect(await call('voice_play', { path: wav('d.wav'), next: true })).toContain('; 1 ahead of it')
+    expect(playing()).toBe('a.wav (+3 queued: d.wav, b.wav, c.wav)')
+    x.lib.sounds.finishPlaying(900); await flush(); await up()
+    expect(playing()).toBe('d.wav (+2 queued: b.wav, c.wav)')
+    expect(await call('voice_stop', { what: 'sound' })).toBe('skipped d.wav; now b.wav (+1 queued)'); await flush(); await up()
+    expect(playing()).toBe('b.wav (+1 queued: c.wav)')
+    x.lib.sounds.finishPlaying(900); await flush(); await up()
+    expect(await call('voice_stop', { what: 'sound' })).toBe('skipped c.wav; nothing else queued')
+    await expect(call('voice_stop', { what: 'sound' })).rejects.toThrow('no sound is playing')
+    expect(x.discord.notifications.filter(n => n.meta.voice_event).length).toBe(0)   // a skip is not news
+  })
+
+  test('the next sound is fetched while this one plays, not before; dropped, it plays nothing and leaks nothing', async () => {
+    const x = await joined(), got: string[] = []
+    x.dl.fn = async u => { got.push(u); return readFileSync(song(x)) }
+    await x.rt.callTool('voice_play', { path: song(x) })
+    await x.rt.callTool('voice_play', { url: 'https://example.com/1.mp3' }); await x.rt.callTool('voice_play', { url: 'https://example.com/2.mp3' })
+    await flush(); expect(got).toEqual([])
+    x.lib.sounds.startPlaying(); await flush()
+    expect(got).toEqual(['https://example.com/1.mp3'])
+    x.lib.sounds.finishPlaying(900); await flush(); await flush()
+    expect([got.length, x.lib.sounds.plays.length]).toEqual([1, 2])             // not fetched twice
+    await x.rt.callTool('voice_stop', {}); await flush()
+    expect([x.lib.sounds.status(), x.lib.sounds.plays.length]).toEqual(['idle', 2])
+  })
+
+  test('stopped while the next one is still downloading: no ffmpeg is left behind', async () => {
+    const x = await joined(), gate = deferred(), long = join(x.config.mediaRoots[0]!, 'long.wav')
+    spawnSync(x.config.ffmpegPath, ['-v', 'error', '-f', 'lavfi', '-i', 'sine=duration=20', '-y', long])
+    const running = () => spawnSync('pgrep', ['-c', '-P', String(process.pid), 'ffmpeg'], { encoding: 'utf8' }).stdout.trim()
+    x.dl.fn = async () => { await gate.promise; return readFileSync(long) }
+    await x.rt.callTool('voice_play', { path: song(x) }); await x.rt.callTool('voice_play', { url: 'https://example.com/a.mp3' })
+    await flush(); x.lib.sounds.startPlaying(); await flush()
+    await x.rt.callTool('voice_stop', {}); gate.resolve()
+    await new Promise(r => setTimeout(r, 300))
+    expect(running()).toBe('0')
   })
 
   test('voice_adjust while a URL is still downloading: it starts that way', async () => {

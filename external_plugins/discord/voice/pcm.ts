@@ -10,6 +10,11 @@ const SEARCH = 480
 const FADE = Float32Array.from({ length: FRAME }, (_, i) => Math.sin(Math.PI / 2 * (i + 0.5) / FRAME) ** 2)
 
 export class PcmReader {
+  private wide = new Float32Array(FRAME * 2)
+  /** Stretched samples waiting to be resampled (pitch), and how far into them we are. */
+  private held = new Float32Array(0)
+  private frac = 0
+
   private mem = Buffer.from(new ArrayBuffer(1 << 16))
   private s = new Int16Array(this.mem.buffer)
   private len = 0                // bytes held
@@ -36,11 +41,34 @@ export class PcmReader {
   private end(): number { return this.base + (this.len >> 2) }
   /** Samples not given out yet. */
   left(): number { return Math.max(0, this.end() - Math.max(this.at, Math.round(this.pos))) }
-  /** A whole frame can be made at this speed. */
-  ready(speed: number): boolean { return this.end() >= (speed === 1 ? this.at : Math.max(this.at, Math.round(this.pos) + SEARCH)) + FRAME }
+  /** How many stretched frames 20 ms at this pitch can take, and at what speed each is read. */
+  private plan(speed: number, pitch: number): { n: number; v: number; step: number } {
+    const step = 2 ** (pitch / 12), need = Math.ceil(this.frac + FRAME * step) + 3
+    return { n: Math.max(0, Math.ceil((need - this.held.length / 2) / FRAME)), v: speed / step, step }
+  }
+  /** 20 ms can be made at this speed and pitch (in semitones). */
+  ready(speed: number, pitch = 0): boolean {
+    if (pitch === 0 && !this.held.length) return this.can(speed, 0)
+    const { n, v } = this.plan(speed, pitch)
+    return n === 0 || this.can(v, Math.ceil((n - 1) * FRAME * Math.max(1, v)))
+  }
+  private can(speed: number, more: number): boolean { return this.end() - more >= (speed === 1 ? this.at : Math.max(this.at, Math.round(this.pos) + SEARCH)) + FRAME }
 
   /** The next 20 ms, stereo interleaved. Past the end is silence. */
-  next(speed: number, out: Float32Array): void {
+  next(speed: number, out: Float32Array, pitch = 0): void {
+    if (pitch === 0 && !this.held.length) { this.stretch(speed, out); return }       // (once used, what is held has to come out)
+    const { n, v, step } = this.plan(speed, pitch)
+    if (n) { const h = new Float32Array(this.held.length + n * FRAME * 2); h.set(this.held); for (let k = 0; k < n; k++) { this.stretch(v, this.wide); h.set(this.wide, this.held.length + k * FRAME * 2) } this.held = h }
+    const h = this.held
+    for (let i = 0; i < FRAME; i++) {
+      const p = this.frac + i * step, q = Math.floor(p), f = p - q
+      for (let c = 0; c < 2; c++) { const j = q * 2 + c, b = h[j]!, d = h[j + 2]!, a = q ? h[j - 2]! : b, e = h[j + 4]!; out[i * 2 + c] = b + .5 * f * (d - a + f * (2 * a - 5 * b + 4 * d - e + f * (3 * (b - d) + e - a))) }
+    }
+    const to = this.frac + FRAME * step, used = Math.max(0, Math.floor(to) - 1)
+    this.held = h.slice(used * 2); this.frac = to - used
+  }
+
+  private stretch(speed: number, out: Float32Array): void {
     const { s } = this, end = this.end(), b = this.base
     const from = speed === 1 ? this.at : this.join(Math.round(this.pos))
     for (let i = 0; i < FRAME; i++) {

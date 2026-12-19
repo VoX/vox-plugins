@@ -151,6 +151,15 @@ describe('ffmpeg for real (local, no network)', () => {
     t.kill()
   })
 
+  test('made ready early: nothing is lost, however long nobody reads it', async () => {
+    for (const sec of [0.2, 0.8, 1.5]) {
+      const wav = spawnSync(FFMPEG, ['-v', 'error', '-f', 'lavfi', '-i', `sine=duration=${sec}`, '-f', 'wav', 'pipe:1'], { maxBuffer: 1 << 24 }).stdout
+      const t = transcode(FFMPEG, playArgs(), wav)
+      await new Promise(r => setTimeout(r, 400))
+      expect((await collect(t.stdout)).length).toBe(Math.round(sec * 48_000) * 4)
+    }
+  })
+
   test('kill() ends a process whose stdin is still open, quickly, and done RESOLVES (our kill is not an error)', async () => {
     const { PassThrough } = await import('stream')
     const feed = new PassThrough()

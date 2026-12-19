@@ -33,6 +33,7 @@ import { resolveVoicePolicy, voiceSpeakerAllowed, type VoicePolicy } from './acc
 import type { VoiceConfig } from './config'
 import type { QaKind, QaLog } from './qa'
 import type { VoiceIdAllocator } from './ids'
+import { describeEffects, mergeEffects } from './effects'
 import type { DiscordSide, Mix, VConn, VMixer, VoiceLib, VPlayer, VReceiveStream, VResource } from './types'
 import { MIN_VOICED_MS, PREROLL_PACKETS, TAIL_PACKETS, VoiceGate, pcmDb, type PacketDecoder } from './vad'
 
@@ -188,6 +189,9 @@ type PlayItem = {
   pending?(): boolean
   /** Sounds: how it is played. */
   mix?: Mix
+  /** Sounds: being made ready while the one before it plays, so it follows without a gap. */
+  prep?: Promise<void>
+  dropped?: boolean
   tc?: Transcode
   res?: VResource
   started: boolean
@@ -985,12 +989,13 @@ export class VoiceSession {
       unheard
   }
 
-  async play(a: { path?: string; url?: string; volume?: number; speed?: number; interrupt?: boolean; inReplyTo?: string; toUserId?: string }): Promise<string> {
+  async play(a: { path?: string; url?: string; volume?: number; speed?: number; effects?: unknown; interrupt?: boolean; next?: boolean; inReplyTo?: string; toUserId?: string }): Promise<string> {
     if (!this.conn || this.left) throw new Error('not connected')
     const hasPath = typeof a.path === 'string' && a.path !== ''
     const hasUrl = typeof a.url === 'string' && a.url !== ''
     if (hasPath === hasUrl) throw new Error('pass exactly one of path or url')
-    const mix = { volume: clampVolume(a.volume), speed: clampSpeed(a.speed) }
+    const effects = mergeEffects(undefined, a.effects)
+    const mix: Mix = { volume: clampVolume(a.volume), speed: clampSpeed(a.speed), ...(effects ? { effects } : {}) }
     let item: Omit<PlayItem, 'responseId' | 'answering'>
     let label: string
     if (hasPath) {
@@ -1016,22 +1021,28 @@ export class VoiceSession {
     })
     // Nobody is "answered" by a sound: talking neither stops it nor opens a follow-up window (that would deliver all
     // their chatter for the length of a song).
-    this.sounds.queue.push({ ...item, responseId: resp.responseId, answering: null })
-    const ahead = this.sounds.queue.length - 1 + (this.sounds.current ? 1 : 0)
+    const it: PlayItem = { ...item, responseId: resp.responseId, answering: null }
+    if (a.next) this.sounds.queue.unshift(it)
+    else this.sounds.queue.push(it)
+    const ahead = this.sounds.queue.indexOf(it) + (this.sounds.current ? 1 : 0)
     this.pump(this.sounds)
+    if (this.sounds.current?.started && this.sounds.queue[0] === it) void this.prepare(it).catch(() => {})
     return `${ahead ? 'queued' : 'playing'} ${label}, length unknown until played (capped at 10 min)${ahead ? `; ${ahead} ahead of it` : ''}`
   }
 
   /** Change the sound playing now (or about to) without restarting it. Queued ones keep their own volume and speed. */
-  adjust(a: { volume?: unknown; speed?: unknown }): string {
-    if (a.volume === undefined && a.speed === undefined) throw new Error('pass volume, speed or both')
+  adjust(a: { volume?: unknown; speed?: unknown; effects?: unknown }): string {
+    if (a.volume === undefined && a.speed === undefined && a.effects === undefined) throw new Error('pass volume, speed or effects')
     const it = this.sounds.current
     if (!it?.mix) throw new Error('no sound is playing')
     const old = it.mix
     it.mix = { volume: a.volume === undefined ? old.volume : clampVolume(a.volume), speed: a.speed === undefined ? old.speed : clampSpeed(a.speed) }
+    const effects = mergeEffects(old.effects, a.effects)
+    if (effects) it.mix.effects = effects
     this.sounds.player.adjust(it.mix)
-    const said = (k: keyof Mix) => `${k} ${old[k] === it.mix![k] ? '' : `${old[k]} → `}${it.mix![k]}`
-    return `${it.label}: ${said('volume')}, ${said('speed')}`
+    const said = (k: 'volume' | 'speed') => `${k} ${old[k] === it.mix![k] ? '' : `${old[k]} → `}${it.mix![k]}`
+    const was = describeEffects(old.effects) || 'no effects', is = describeEffects(effects) || 'no effects'
+    return `${it.label}: ${said('volume')}, ${said('speed')}${was === is ? (effects ? `, ${is}` : '') : `, ${was} → ${is}`}`
   }
 
   /** A downloaded file as a seekable fd: written 0600 to the private scratch dir, opened, and unlinked at once. */
@@ -1050,6 +1061,19 @@ export class VoiceSession {
       if (which !== 'sounds') this.stopGen++
       return (which !== 'sounds' ? this.stopTrack(this.speech, reason) : 0) + (which !== 'speech' ? this.stopTrack(this.sounds, reason) : 0)
     } finally { this.stopping = false }
+  }
+
+  /** End the sound playing now; the next one queued starts. */
+  skip(): string {
+    const tr = this.sounds, c = tr.current
+    if (!c) throw new Error('no sound is playing')
+    const rest = tr.queue
+    tr.queue = []
+    this.stop('skip', 'sounds')
+    tr.queue = rest
+    const then = rest.length ? `now ${rest[0]!.label}${rest.length > 1 ? ` (+${rest.length - 1} queued)` : ''}` : 'nothing else queued'
+    this.pump(tr)
+    return `skipped ${c.label}; ${then}`
   }
 
   private stopTrack(tr: Track, reason: string): number {
@@ -1071,9 +1095,22 @@ export class VoiceSession {
     return cleared
   }
 
-  trackInfo(which: TrackName): { current: string | null; queued: number; mix?: Mix } {
+  trackInfo(which: TrackName): { current: string | null; queued: number; next: string[]; mix?: Mix } {
     const { current, queue } = this[which]
-    return { current: current?.label ?? null, queued: queue.length, mix: current?.mix }
+    return { current: current?.label ?? null, queued: queue.length, next: queue.map(q => q.label), mix: current?.mix }
+  }
+
+  /** Fetch it and start its ffmpeg, which then waits with a third of a second ready. */
+  private prepare(item: PlayItem): Promise<void> {
+    item.prep = (async () => {
+      const { data, args } = await item.input()
+      if (item.dropped) { release(data); return }
+      if (Buffer.isBuffer(data) && data.length === 0) throw new Error('nothing to play')
+      item.tc = transcode(this.ctx.config.ffmpegPath, args, data)
+      item.tc.done.catch(e => this.error('ffmpeg', (e as Error).message))
+    })()
+    item.prep.catch(() => {})                                // reported when its turn comes
+    return item.prep
   }
 
   private pump(tr: Track): void {
@@ -1085,11 +1122,8 @@ export class VoiceSession {
     this.watch(tr, item)
     void (async () => {
       try {
-        const { data, args } = await item.input()
-        if (tr.current !== item) { release(data); return }   // stopped or skipped while preparing
-        if (Buffer.isBuffer(data) && data.length === 0) throw new Error('nothing to play')
-        item.tc = transcode(this.ctx.config.ffmpegPath, args, data)
-        item.tc.done.catch(e => this.error('ffmpeg', (e as Error).message))
+        await (item.prep ?? this.prepare(item))
+        if (tr.current !== item || !item.tc) return          // stopped or skipped while preparing
         item.res = tr.player.play(item.tc.stdout, item.mix)
       } catch (e) {
         if (!(e instanceof TtsAborted)) this.error(item.kind === 'tts' ? 'tts' : 'play', (e as Error).message)
@@ -1130,6 +1164,8 @@ export class VoiceSession {
     if (!item) return
     if (item.started) return
     item.started = true
+    const after = this.sounds.queue[0]
+    if (tr === this.sounds && after && !after.prep) void this.prepare(after).catch(() => {})
     this.lastActivity = this.ctx.now()
     const pb = this.playbacks.get(item.responseId)
     if (pb && pb.firstAudioAt === null) {
@@ -1179,6 +1215,7 @@ export class VoiceSession {
 
   private finishItem(item: PlayItem, interruptedBy: string | null): void {
     if (item.watch !== undefined) { this.ctx.clearRepeat(item.watch); item.watch = undefined }
+    item.dropped = true
     try { item.tc?.kill() } catch {}
     if (interruptedBy) { try { item.cancel?.() } catch {} }
     const pb = this.playbacks.get(item.responseId)

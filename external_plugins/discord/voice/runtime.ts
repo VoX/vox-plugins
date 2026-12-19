@@ -13,6 +13,7 @@ import { VoiceIdAllocator, voiceIdChannel } from './ids'
 import { resolveVoicePolicy } from './access'
 import { ensureQaDir, type VoiceConfig } from './config'
 import { VoiceSession, type NoticeEntry, type SessionCtx, type SttJob, type TrackName } from './session'
+import { describeEffects } from './effects'
 import { VOICE_TOOL_DEFS, VOICE_TOOL_NAMES } from './tools'
 import { TurnObserver } from './turns'
 import { buildDigest } from './report'
@@ -196,13 +197,14 @@ export class VoiceRuntime {
       }
       case 'voice_play': {
         const s = this.pick(args.guild_id as string | undefined, args.in_reply_to as string | undefined)
-        return s.play({ path: str(args.path), url: str(args.url), volume: args.volume as number | undefined, speed: args.speed as number | undefined, interrupt: args.interrupt === true, inReplyTo: str(args.in_reply_to), toUserId: str(args.to_user_id) })
+        return s.play({ path: str(args.path), url: str(args.url), volume: args.volume as number | undefined, speed: args.speed as number | undefined, effects: args.effects, next: args.next === true, interrupt: args.interrupt === true, inReplyTo: str(args.in_reply_to), toUserId: str(args.to_user_id) })
       }
-      case 'voice_adjust': return this.pick(args.guild_id as string | undefined, undefined).adjust({ volume: args.volume ?? undefined, speed: args.speed ?? undefined })
+      case 'voice_adjust': return this.pick(args.guild_id as string | undefined, undefined).adjust({ volume: args.volume ?? undefined, speed: args.speed ?? undefined, effects: args.effects ?? undefined })
       case 'voice_stop': {
         const s = this.pick(args.guild_id as string | undefined, undefined)
         const what = args.what ?? 'all'
-        if (what !== 'all' && what !== 'speech' && what !== 'sounds') throw new Error(`what must be "speech", "sounds" or "all", got ${JSON.stringify(what)}`)
+        if (what === 'sound') return s.skip()
+        if (what !== 'all' && what !== 'speech' && what !== 'sounds') throw new Error(`what must be "sound", "sounds", "speech" or "all", got ${JSON.stringify(what)}`)
         return `stopped${what === 'all' ? '' : ` ${what}`}; cleared ${s.stop('voice_stop', what === 'all' ? undefined : what)}`
       }
       default: throw new Error(`unknown voice tool ${name}`)
@@ -429,7 +431,7 @@ export class VoiceRuntime {
     if (this.sessions.size === 0) lines.push('not in any voice channel')
     for (const [id, r] of this.reconnecting) if (!this.sessions.has(id)) lines.push(`the connection to <#${r.channelId}> dropped; trying to get back in`)
     for (const s of this.sessions.values()) {
-      const track = (t: TrackName) => { const q = s.trackInfo(t); return `${q.current ?? '(nothing)'}${q.mix ? ` at volume ${q.mix.volume}, speed ${q.mix.speed}` : ''}${q.queued ? ` (+${q.queued} queued)` : ''}` }
+      const track = (t: TrackName) => { const q = s.trackInfo(t); return `${q.current ?? '(nothing)'}${q.mix ? ` at volume ${q.mix.volume}, speed ${q.mix.speed}${q.mix.effects ? `, ${describeEffects(q.mix.effects)}` : ''}` : ''}${q.queued ? ` (+${q.queued} queued${t === 'sounds' ? `: ${q.next.join(', ')}` : ''})` : ''}` }
       const present = s.humansPresent().map(u => s.labelled(u))
       lines.push(
         `<#${s.channelId}> (guild ${s.guildId}) — joined ${Math.round((this.now() - s.joinedAt) / 60_000)} min ago; listening: ${s.listening ? s.listenMode : 'off'}`,

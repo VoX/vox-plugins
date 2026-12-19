@@ -10,7 +10,7 @@
 
 import { spawn } from 'child_process'
 import { closeSync } from 'fs'
-import type { Readable } from 'stream'
+import { PassThrough, type Readable } from 'stream'
 
 /** Hard cap on what one play can last, in seconds. ffprobe cannot always read a duration from a pipe. */
 export const MAX_PLAY_SECONDS = 600
@@ -149,8 +149,13 @@ export function transcode(ffmpegPath: string, args: string[], input: Buffer | Re
   })
   // A rejection nobody awaits must not become an unhandled rejection; callers that care await `done`.
   done.catch(() => {})
+  // Bun throws away what nobody has started to read when a process exits: a short sound made ready early was silent.
+  const out = new PassThrough({ highWaterMark: 96_000 })
+  proc.stdout!.on('error', e => out.destroy(e))
+  proc.stdout!.on('close', () => out.end())
+  proc.stdout!.pipe(out)
   return {
-    stdout: proc.stdout!,
+    stdout: out,
     done,
     kill: () => {
       if (killed || exited) return
