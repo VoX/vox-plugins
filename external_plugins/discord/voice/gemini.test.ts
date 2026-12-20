@@ -2,7 +2,7 @@ import { test, expect, describe, beforeAll, afterAll } from 'bun:test'
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { readGeminiKey, transcribe, synthesize, synthesizeStream, scrubKey, classifyTranscript, modelUrl, sttPrompt, STT_MAX_PEOPLE, sttThinkingConfig, ttsTranscript, stripTtsTags, audioChunksIn, validateStyle, TtsAborted, TTS_TAGS, MAX_TRANSCRIPT_CHARS, type FetchLike } from './gemini'
+import { readGeminiKey, transcribe, synthesize, synthesizeStream, scrubKey, classifyTranscript, isTranscriber, modelUrl, speechPieces, sttPrompt, SttNotWanted, STT_BOTH_MS, STT_FIRST_MS, transcribeWithFallback, vocabularyTerms, STT_MAX_PEOPLE, sttThinkingConfig, ttsTranscript, stripTtsTags, audioChunksIn, validateStyle, TtsAborted, TTS_TAGS, MAX_TRANSCRIPT_CHARS, type FetchLike } from './gemini'
 
 // A FAKE key, and a mocked fetch: nothing here ever reaches Google.
 const FAKE_KEY = 'AIzaFAKE-test-key-0123456789abcdef'
@@ -29,6 +29,118 @@ function mockFetch(respond: (c: Call) => { status: number; body: string }): { fe
   return { fetch, calls }
 }
 const sttOk = (text: string, speech = true) => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ speech, text }) }] } }] })
+
+// The word list's transcriber (2026-12-20): another API, a list instead of a prompt, and nothing kept
+const heard = (text: string | null, status = 'completed') => JSON.stringify({ status, ...(text === null ? {} : { steps: [{ type: 'model_output', content: [{ type: 'text', text, annotations: [{ type: 'word_info', text }] }] }] }) })
+describe('transcriber', () => {
+  const run = (m: ReturnType<typeof mockFetch>, more: object = {}) => transcribe({ fetch: m.fetch, keyFile, model: 'gemini-transcribe-1', audio: Buffer.from('OggS fake'), botNames: ['tinyclaw'], ...more })
+  test('which models are one', () => {
+    for (const m of ['gemini-transcribe-1', 'gemini-3.5-transcribe', 'gemini-transcribe-2', 'gemini-transcribe-1.5']) expect(isTranscriber(m)).toBe(true)
+    for (const m of ['gemini-3.5-flash-lite', 'gemini-transcribe-live-1', 'gemini-3.5-transcribe-live', 'gemini-3.8-flash', '']) expect(isTranscriber(m)).toBe(false)
+  })
+  test('the request: interactions, the key in a header alone, the clip, the words (the bot, then people, then the list), no prompt, NOTHING STORED', async () => {
+    const m = mockFetch(() => ({ status: 200, body: heard('hey tinyclaw') }))
+    const r = await run(m, { people: ['celuhark', 'Fungal   Stalker', '"; x'], vocabulary: ['kaiju', 'TinyClaw', 'C#', 'force push', 'kaiju'] })
+    expect(r.text).toBe('hey tinyclaw')
+    const c = m.calls[0]!
+    expect(c.url).toBe('https://generativelanguage.googleapis.com/v1beta/interactions')
+    expect(c.headers['x-goog-api-key']).toBe(FAKE_KEY); expect(JSON.stringify(c.body)).not.toContain(FAKE_KEY)
+    expect(c.body).toEqual({
+      model: 'gemini-transcribe-1', store: false,
+      input: [{ type: 'audio', data: Buffer.from('OggS fake').toString('base64'), mime_type: 'audio/ogg' }],
+      generation_config: { transcription_config: { custom_vocabulary: ['tinyclaw', 'celuhark', 'Fungal Stalker', 'kaiju', 'C#', 'force push'] } },
+    })
+  })
+  test('nobody spoke: no steps, no words; several pieces are joined; a thought or a half answer is not a transcript', async () => {
+    const of = (body: string) => run(mockFetch(() => ({ status: 200, body })))
+    expect((await of(heard(null))).text).toBe('')
+    expect((await of(JSON.stringify({ status: 'completed', steps: [{ type: 'thought', content: [{ type: 'text', text: 'hmm' }] }, { type: 'model_output', content: [{ type: 'text', text: 'one ' }, { type: 'audio', data: 'x' }, { type: 'text', text: 'two' }] }] }))).text).toBe('one two')
+    await expect(of(heard('half a sen', 'incomplete'))).rejects.toThrow('transcription ended with incomplete')
+    await expect(of('{}')).rejects.toThrow('no status')
+    expect((await of(heard('x'.repeat(5000)))).text.length).toBe(MAX_TRANSCRIPT_CHARS)
+  })
+  test('the list: each entry cleaned, the same word once whatever its case, never over what the API takes', () => {
+    expect(vocabularyTerms(['a', '', '  ', '...', 'lbp2', 'one two three four five six', 'x'.repeat(49), 'na\u0000me', '<b>hi</b>', '好的', 'LBP2', "barron's"])).toEqual(['lbp2', 'na me', 'b hi /b', '好的', "barron's"])
+    expect(vocabularyTerms(Array.from({ length: 1500 }, (_, i) => `word${i}`)).length).toBe(1000)
+  })
+  test('a model that is prompted gets the words too, as many as a prompt should hold', () => {
+    const p = sttPrompt(['tinyclaw'], ['celuhark'], ['kaiju', 'celuhark', ...Array.from({ length: 400 }, (_, i) => `word${i}`)])
+    expect(p).toContain('Words that come up here: "kaiju", "word0"'); expect(p.split('"celuhark"').length).toBe(2)
+    expect(p).toContain('"word298"'); expect(p).not.toContain('"word299"')
+    expect(sttPrompt(['tinyclaw'])).not.toContain('Words that come up')
+  })
+  test('what it says is believed: "thanks" and "okay" are only held against a model that invents them', () => {
+    for (const t of ['thanks', 'Okay.', 'bye', 'you', 'Thank you.']) { expect(classifyTranscript(t, 'gemini-transcribe-1')).toBe('ok'); expect(classifyTranscript(t, 'gemini-3.5-flash-lite')).toBe('hallucination'); expect(classifyTranscript(t)).toBe('hallucination') }
+    expect(classifyTranscript('Thanks for watching!', 'gemini-transcribe-1')).toBe('hallucination'); expect(classifyTranscript('[laughter]', 'gemini-transcribe-1')).toBe('noise')
+  })
+  const two = { keyFile: '', model: 'gemini-transcribe-1', fallbackModel: 'gemini-3.5-flash-lite' as string | null, audio: Buffer.from('clip'), botNames: ['tinyclaw'], again: () => ({ vocabulary: ['kaiju'] }) as { vocabulary?: string[]; people?: string[] } | null }
+  test('when it fails the second model hears the same clip, and says so; a good answer asks nobody else; with no second the error stands', async () => {
+    const opts = { ...two, keyFile }
+    const both = mockFetch(c => c.url.endsWith('/interactions') ? { status: 503, body: 'down' } : { status: 200, body: sttOk('hey') })
+    const r = await transcribeWithFallback({ ...opts, fetch: both.fetch })
+    expect([r.text, r.model]).toEqual(['hey', 'gemini-3.5-flash-lite']); expect(r.failed).toContain('503')
+    expect(both.calls.length).toBe(2); expect(both.calls[1]!.body.contents[0].parts[1].inline_data.data).toBe(Buffer.from('clip').toString('base64')); expect(both.calls[1]!.body.contents[0].parts[0].text).toContain('"kaiju"')
+    const good = mockFetch(() => ({ status: 200, body: heard('yo') })); const g = await transcribeWithFallback({ ...opts, fetch: good.fetch })
+    expect([g.text, g.model, g.failed, good.calls.length]).toEqual(['yo', 'gemini-transcribe-1', undefined, 1])
+    for (const fallbackModel of [null, 'gemini-transcribe-1']) { const m = mockFetch(() => ({ status: 503, body: 'down' })); await expect(transcribeWithFallback({ ...opts, fetch: m.fetch, fallbackModel })).rejects.toThrow('503'); expect(m.calls.length).toBe(1) }
+    // both down: both reasons
+    const dead = mockFetch(c => c.url.endsWith('/interactions') ? { status: 403, body: 'no access' } : { status: 429, body: 'slow down' })
+    await expect(transcribeWithFallback({ ...opts, fetch: dead.fetch })).rejects.toThrow(/403: no access; then .*429: slow down/)
+  })
+  test('the clip is NOT sent again, nor at all, once it is not wanted; and the names are asked for afresh', async () => {
+    let wanted = true; const people = ['celuhark', 'carol'], opts = { ...two, keyFile, again: () => (wanted ? { people: [...people] } : null) }
+    const m = mockFetch(() => { wanted = false; return { status: 503, body: 'down' } })   // (they opt out while the first is under way)
+    await expect(transcribeWithFallback({ ...opts, fetch: m.fetch })).rejects.toThrow(SttNotWanted); expect(m.calls.length).toBe(1)
+    await expect(transcribeWithFallback({ ...opts, fetch: m.fetch })).rejects.toThrow(SttNotWanted); expect(m.calls.length).toBe(1)
+    wanted = true; const n = mockFetch(c => { people.length = 1; return c.url.endsWith('/interactions') ? { status: 503, body: 'down' } : { status: 200, body: sttOk('hey') } })
+    await transcribeWithFallback({ ...opts, fetch: n.fetch })
+    expect(JSON.stringify(n.calls[0]!.body)).toContain('carol'); expect(JSON.stringify(n.calls[1]!.body)).not.toContain('carol')
+  })
+  test('a first model that hangs is given up on, and the two together take no longer than one alone used to', async () => {
+    expect(STT_FIRST_MS).toBeLessThan(STT_BOTH_MS); expect(STT_BOTH_MS).toBe(10_000)
+    const real = setTimeout, waits: number[] = []
+    globalThis.setTimeout = ((f: () => void, ms: number) => { waits.push(ms); return real(f, ms >= 1000 ? 5 : ms) }) as typeof setTimeout
+    try {
+      let t = 0; const hang: FetchLike = (_u, init) => new Promise((_r, no) => init.signal!.addEventListener('abort', () => no(new Error('aborted'))))
+      await expect(transcribeWithFallback({ ...two, keyFile, fetch: hang, now: () => (t += 2500) })).rejects.toThrow(/timed out after 5000 ms.*; then .*timed out after 7500 ms/)
+      waits.length = 0; await expect(transcribeWithFallback({ ...two, keyFile, fetch: hang, fallbackModel: null })).rejects.toThrow('timed out after 10000 ms')
+    } finally { globalThis.setTimeout = real }
+  })
+  test('a first model that is not a transcriber keeps its 10 s; the second then gets its few', async () => {
+    const real = setTimeout; globalThis.setTimeout = ((f: () => void, ms: number) => real(f, ms >= 1000 ? 5 : ms)) as typeof setTimeout
+    try {
+      let t = 0; const hang: FetchLike = (_u, init) => new Promise((_r, no) => init.signal!.addEventListener('abort', () => no(new Error('aborted'))))
+      await expect(transcribeWithFallback({ ...two, keyFile, model: 'gemini-2.5-pro', fetch: hang, now: () => (t += 10_000) })).rejects.toThrow(/timed out after 10000 ms.*; then .*timed out after 3000 ms/)
+    } finally { globalThis.setTimeout = real }
+  })
+  test('both reasons fit into what the log keeps, however long the first is', async () => {
+    const m = mockFetch(c => ({ status: c.url.endsWith('/interactions') ? 503 : 429, body: 'y'.repeat(900) })); let msg = ''
+    try { await transcribeWithFallback({ ...two, keyFile, fetch: m.fetch }) } catch (e) { msg = (e as Error).message } expect(msg.slice(0, 300)).toContain('503'); expect(msg.slice(0, 300)).toContain('429')
+  })
+  test('at most 40 people go to a transcriber too, so they cannot push the words out', async () => {
+    const m = mockFetch(() => ({ status: 200, body: heard('x') })); await run(m, { people: Array.from({ length: 1200 }, (_, i) => `person${i}`), vocabulary: ['kaiju'] })
+    const v = m.calls[0]!.body.generation_config.transcription_config.custom_vocabulary; expect(v.length).toBe(42); expect(v.at(-1)).toBe('kaiju')
+  })
+  test('any end but "completed" is an error, not silence', async () => {
+    for (const st of ['failed', 'cancelled', 'in_progress', 'incomplete']) await expect(run(mockFetch(() => ({ status: 200, body: heard(null, st) })))).rejects.toThrow(`ended with ${st}`)
+  })
+  test('an error body that echoes the key never shows any of it, wherever it is cut', async () => {
+    for (const pad of [250, 280, 295]) { const m = mockFetch(() => ({ status: 400, body: 'x'.repeat(pad) + FAKE_KEY })); let msg = ''; try { await run(m) } catch (e) { msg = (e as Error).message } expect(msg).toContain('HTTP 400'); expect(msg).not.toContain(FAKE_KEY.slice(0, 5)) }
+  })
+})
+
+describe('a whisper', () => {
+  const D = 'dry deadpan'
+  test('goes into the style, and is a request of its own from where it starts', () => {
+    expect(speechPieces("<whispers> don't tell seb.", D)).toEqual([{ text: "<whispers> don't tell seb.", style: 'whispering' }])
+    for (const w of ['<Whispering>', '<whispers>', '<whisper>', '[whispers]', '[whispering]']) expect(speechPieces(`the trucks are stuck. ${w} I think they like it.`, D)).toEqual([{ text: 'the trucks are stuck.', style: D }, { text: '<whispers> I think they like it.', style: 'whispering' }])
+    expect(speechPieces('<sigh> <whispers> fine.', D)).toEqual([{ text: '<sigh> <whispers> fine.', style: 'whispering' }])
+    expect(speechPieces('<whispers> ok.', '')).toEqual([{ text: '<whispers> ok.', style: 'whispering' }])
+  })
+  test('no whisper, one already asked for, and one with nothing after it are left as they are', () => {
+    for (const [t, s] of [['<sigh> fine.', D], ['<whispers> shh.', 'whispered urgently'], ['fine. <whispers>', D], ['he whispers a lot', D]] as const) expect(speechPieces(t, s)).toEqual([{ text: t, style: s }])
+  })
+})
 
 describe('key file', () => {
   test('reads GEMINI_API_KEY (quoted, export, or a bare single line)', () => {
@@ -186,6 +298,7 @@ describe('TTS: Interactions API, streamed', () => {
     expect(JSON.stringify(c.body)).not.toContain(FAKE_KEY)
     expect(c.body).toEqual({
       model: 'gemini-3.8-flash-lite-tts',
+      store: false,
       input: [{ type: 'user_input', content: [{ type: 'text', text, annotations: [{ type: 'speech_metadata', style: 'dry deadpan, a little weary, quick' }] }] }],
       response_format: { type: 'audio', mime_type: 'audio/l16', sample_rate: 24000 },
       generation_config: { speech_config: [{ voice: 'Leda' }] },
@@ -199,6 +312,13 @@ describe('TTS: Interactions API, streamed', () => {
     expect(ttsTranscript('<sigh> <not-a-tag> 3 < 4 and 5 > 2')).toBe('<sigh> <not-a-tag> 3 < 4 and 5 > 2')
     expect(ttsTranscript('[sigh] fine. [long pause] [Laugh]')).toBe('<sigh> fine. <long pause> <laugh>')
     expect(ttsTranscript('[not a tag] stays')).toBe('[not a tag] stays')
+  })
+  test('an error that echoes the key never shows any of it, wherever it is cut: refused, or in the stream', async () => {
+    for (const pad of [250, 280, 295]) {
+      const said = async (f: FetchLike) => { try { await synthesize({ fetch: f, keyFile, model: 'm', voice: 'Leda', text: 'hi' }); return '' } catch (e) { return (e as Error).message } }
+      const a = await said(mockFetch(() => ({ status: 400, body: 'x'.repeat(pad) + FAKE_KEY })).fetch), b = await said(mockFetch(() => ({ status: 200, body: `data: ${JSON.stringify({ error: { message: 'x'.repeat(pad) + FAKE_KEY } })}\n\n` })).fetch)
+      expect(a).toContain('HTTP 400'); expect(b).toContain('stream error'); for (const m of [a, b]) expect(m).not.toContain(FAKE_KEY.slice(0, 5))
+    }
   })
   test('empty style → no annotations at all; a paragraph of direction is refused', async () => {
     const m = sseFetch([audioEv(Buffer.from([1, 0]))])

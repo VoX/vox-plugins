@@ -211,9 +211,11 @@ export type GeminiMock = {
   ttsCalls: number
   /** Queue of transcripts returned in order; a function lets a test hold a call open. */
   stt: Array<string | (() => Promise<string>)>
-  ttsFail: boolean
+  ttsFail: boolean | ((body: any) => boolean)
+  /** Set: a stream gives its first half at once and the rest when this settles. */
+  ttsHold: Promise<void> | null
   ttsBodies: any[]
-  sttPrompts: string[]
+  sttPrompts: string[]; sttWords: string[][]
   urls: string[]
   headers: Array<Record<string, string>>
 }
@@ -221,18 +223,29 @@ export type GeminiMock = {
 export function geminiMock(): GeminiMock {
   const pcm = Buffer.alloc(24000 * 2 / 5)  // 200 ms of silence
   const m: GeminiMock = {
-    sttCalls: 0, ttsCalls: 0, stt: [], ttsFail: false, ttsBodies: [], sttPrompts: [], urls: [], headers: [],
+    sttCalls: 0, ttsCalls: 0, stt: [], ttsFail: false, ttsHold: null, ttsBodies: [], sttPrompts: [], sttWords: [], urls: [], headers: [],
     fetch: async (url, init) => {
       m.urls.push(url); m.headers.push(init.headers)
       const body = JSON.parse(init.body)
+      if (/transcribe/.test(String(body.model))) {
+        // A transcriber (Interactions API, whole answer)
+        m.sttCalls++; m.sttWords.push(body.generation_config?.transcription_config?.custom_vocabulary ?? [])
+        const next = m.stt.shift() ?? '', text = typeof next === 'function' ? await next() : next
+        return { ok: true, status: 200, text: async () => JSON.stringify({ status: 'completed', ...(text ? { steps: [{ type: 'model_output', content: [{ type: 'text', text }] }] } : {}) }) }
+      }
       if (url.includes('/interactions')) {
         // Streamed TTS (Interactions API, SSE): two audio deltas.
         m.ttsCalls++
         m.ttsBodies.push(body)
-        if (m.ttsFail) return { ok: false, status: 500, text: async () => 'tts down' }
+        if (typeof m.ttsFail === 'function' ? m.ttsFail(body) : m.ttsFail) return { ok: false, status: 500, text: async () => 'tts down' }
         const half = pcm.length / 2
         const sse = [pcm.subarray(0, half), pcm.subarray(half)]
           .map(p => `data: ${JSON.stringify({ event_type: 'step.delta', delta: { type: 'audio', data: p.toString('base64') } })}\n\n`).join('')
+        const hold = m.ttsHold
+        if (hold) {
+          const cut = sse.indexOf('\n\n') + 2, enc = new TextEncoder()
+          return { ok: true, status: 200, text: async () => sse, body: new ReadableStream({ async start(c) { c.enqueue(enc.encode(sse.slice(0, cut))); await hold; c.enqueue(enc.encode(sse.slice(cut))); c.close() } }) } as any
+        }
         return { ok: true, status: 200, text: async () => sse }
       }
       m.sttCalls++

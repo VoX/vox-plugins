@@ -75,6 +75,8 @@ async function callGemini(opts: {
   model: string
   body: unknown
   timeoutMs: number
+  /** Where to send it (default: the model's generateContent). */
+  url?: string
 }): Promise<any> {
   const key = readGeminiKey(opts.keyFile)
   const ac = new AbortController()
@@ -82,7 +84,7 @@ async function callGemini(opts: {
   try {
     let res
     try {
-      res = await opts.fetch(modelUrl(opts.model), {
+      res = await opts.fetch(opts.url ?? modelUrl(opts.model), {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
         body: JSON.stringify(opts.body),
@@ -98,7 +100,7 @@ async function callGemini(opts: {
         ? `gemini ${opts.model}: timed out after ${opts.timeoutMs} ms reading the response`
         : scrubKey(`gemini ${opts.model}: reading the response failed: ${(e as Error)?.message ?? e}`, key))
     }
-    if (!res.ok) throw new Error(scrubKey(`gemini ${opts.model}: HTTP ${res.status}: ${text.slice(0, 300)}`, key))
+    if (!res.ok) throw new Error(`gemini ${opts.model}: HTTP ${res.status}: ${scrubKey(text, key).slice(0, 300)}`)   // (scrubbed BEFORE it is cut: half a key is not recognised)
     try { return JSON.parse(text) } catch { throw new Error(`gemini ${opts.model}: response was not JSON`) }
   } finally {
     clearTimeout(timer)
@@ -115,7 +117,62 @@ async function callGemini(opts: {
  * up: without them "celuhark, the user" was heard as "tell you hark the user" (2026-12-18).
  */
 export const STT_MAX_PEOPLE = 40
-export function sttPrompt(botNames: readonly string[], people: readonly string[] = []): string {
+/** Words of the vocabulary a PROMPT may carry; a transcriber takes them as a list of its own, up to MAX_VOCABULARY. */
+export const STT_MAX_PROMPT_WORDS = 300
+
+/**
+ * Is this one of Google's speech-to-text models (gemini-transcribe-1)? They take the audio and a list of words, not a prompt,
+ * over the Interactions API; every other model is asked with sttPrompt. (The live ones stream over a socket: not supported.)
+ *
+ * Measured 2026-12-20, 184 clips, words wrong: real people in meetings 13.4% with 3.5 Flash-Lite, 9.8% with this; our own kind of sentence
+ * (names, games, code; over room noise and music) 15.6% and, with a list of 377 words, 5.8%; key words right 39 of 59 and 56 of 59. Without a
+ * list it is 13.1% and 41: the list is most of it. The middle clip took 0.4 s (0.7 s with Flash-Lite, and 1.0 s with this while it was
+ * being stored). On silence, hiss and a fan, 0.6 to 30 s, with the bot's name in the list: nothing invented, 90 of 90.
+ */
+export function isTranscriber(model: string): boolean {
+  return /^gemini-(?:\d[\d.]*-)?transcribe(?:-\d[\d.]*)?$/.test(model)
+}
+
+/** The most words the API takes ("up to 1,000 terms"). */
+export const MAX_VOCABULARY = 1000
+/** One entry of the word list: letters, digits and the marks names and code carry, 2 to 48 characters, 5 words at most; or null. */
+export function vocabularyTerm(t: string): string | null {
+  const w = t.normalize('NFKC').replace(/[^\p{L}\p{N}_.'+#/ -]+/gu, ' ').trim().replace(/\s+/g, ' ')
+  return w.length >= 2 && w.length <= 48 && w.split(' ').length <= 5 && /[\p{L}\p{N}]/u.test(w) ? w : null
+}
+export function vocabularyTerms(...lists: (readonly string[])[]): string[] {
+  const out = new Map<string, string>()
+  for (const l of lists) for (const t of l) {
+    const w = vocabularyTerm(t)
+    if (w !== null && !out.has(w.toLowerCase()) && out.size < MAX_VOCABULARY) out.set(w.toLowerCase(), w)
+  }
+  return [...out.values()]
+}
+
+/**
+ * What a transcriber is sent. `store: false`: the Interactions API otherwise keeps every request, here people's voices, for 55 days.
+ * No language is named, so it goes on hearing whichever is spoken (Chinese came back as Chinese either way). Verbatim is its default
+ * mode: the "smart" one rewrites what was said, and follows editing instructions spoken in it.
+ */
+export function transcriberRequestBody(model: string, audio: Buffer, vocabulary: readonly string[]): Record<string, unknown> {
+  return {
+    model,
+    store: false,
+    input: [{ type: 'audio', data: audio.toString('base64'), mime_type: 'audio/ogg' }],
+    ...(vocabulary.length > 0 ? { generation_config: { transcription_config: { custom_vocabulary: vocabulary } } } : {}),
+  }
+}
+/** The words in a transcriber's answer: the text of its model_output steps ('' when nobody spoke: it then has no steps). */
+export function transcriberText(json: any): string {
+  const status = String(json?.status ?? '')
+  if (status !== 'completed') throw new Error(`transcription ended with ${status || 'no status'}`)
+  const steps = Array.isArray(json.steps) ? json.steps : []
+  return steps.filter((s: any) => s?.type === 'model_output')
+    .flatMap((s: any) => (Array.isArray(s.content) ? s.content : []))
+    .map((c: any) => (c?.type === 'text' && typeof c.text === 'string' ? c.text.trim() : ''))
+    .filter(Boolean).join(' ')
+}
+export function sttPrompt(botNames: readonly string[], people: readonly string[] = [], vocabulary: readonly string[] = []): string {
   const seen = new Set<string>()
   const names: string[] = []
   // Validated and normalised (lowercase, letters/digits/spaces only, ≤ 3 words): a name can never carry a quote
@@ -138,7 +195,11 @@ export function sttPrompt(botNames: readonly string[], people: readonly string[]
   const who = folk.length
     ? ` People they may mention: ${folk.map(n => `"${n}"`).join(', ')} (use one of these spellings only where that name is said).`
     : ''
-  return `Transcribe this recording verbatim, every word that is spoken, from the first to the last.${hint}${who} ` +
+  const words = vocabularyTerms(vocabulary).filter(w => !seen.has(w.toLowerCase())).slice(0, STT_MAX_PROMPT_WORDS)
+  const terms = words.length
+    ? ` Words that come up here: ${words.map(w => `"${w}"`).join(', ')} (use one of these spellings only where that word is said).`
+    : ''
+  return `Transcribe this recording verbatim, every word that is spoken, from the first to the last.${hint}${who}${terms} ` +
     'If nobody speaks in it (silence, breathing, background noise), set speech to false and text to "".'
 }
 
@@ -178,9 +239,21 @@ export async function transcribe(opts: {
   audio: Buffer
   botNames: readonly string[]
   people?: readonly string[]
+  /** The bot's word list (config vocabFile): names, games, code; what people here say that a dictionary does not have. */
+  vocabulary?: readonly string[]
   timeoutMs?: number
 }): Promise<{ text: string; ms: number }> {
   const t0 = Date.now()
+  if (isTranscriber(opts.model)) {
+    const people = (opts.people ?? []).map(n => personName(n)).filter((n): n is string => n !== null).slice(0, STT_MAX_PEOPLE)
+    const json = await callGemini({
+      fetch: opts.fetch, keyFile: opts.keyFile, model: opts.model, timeoutMs: opts.timeoutMs ?? 10_000, url: interactionsUrl(false),
+      body: transcriberRequestBody(opts.model, opts.audio, vocabularyTerms(opts.botNames, people, opts.vocabulary ?? [])),
+    })
+    let said: string
+    try { said = transcriberText(json) } catch (e) { throw new Error(`gemini ${opts.model}: ${(e as Error).message}`) }
+    return { text: said.slice(0, MAX_TRANSCRIPT_CHARS), ms: Date.now() - t0 }
+  }
   const json = await callGemini({
     fetch: opts.fetch,
     keyFile: opts.keyFile,
@@ -188,7 +261,7 @@ export async function transcribe(opts: {
     timeoutMs: opts.timeoutMs ?? 10_000,
     body: {
       contents: [{ parts: [
-        { text: sttPrompt(opts.botNames, opts.people) },
+        { text: sttPrompt(opts.botNames, opts.people, opts.vocabulary) },
         { inline_data: { mime_type: 'audio/ogg', data: opts.audio.toString('base64') } },
       ] }],
       generationConfig: {
@@ -218,20 +291,69 @@ export async function transcribe(opts: {
   return { text, ms: Date.now() - t0 }
 }
 
+/**
+ * With a second model to ask, a transcriber gets this long (a 58 s clip takes it 1.1 s), and the two together no longer than one alone used to.
+ * Any other first model keeps its 10 s, since it may be a slow one, and the second gets at least STT_LAST_MS.
+ */
+export const STT_FIRST_MS = 5000
+export const STT_BOTH_MS = 10_000
+export const STT_LAST_MS = 3000
+export type SttOptions = Parameters<typeof transcribe>[0]
+/**
+ * transcribe(), and when that fails (an outage, a refused clip, a model that is gone), once more with the second model: one lost sentence is
+ * a question nobody answers. `again` is asked BEFORE the clip is sent a second time, up to 5 s after the first: it says no (null) when the
+ * speaker has opted out since, or the bot has stopped listening, and otherwise gives the names and words as they stand now.
+ * `model` is the one that answered; `failed` why the first did not.
+ */
+export async function transcribeWithFallback(opts: Omit<SttOptions, 'people' | 'vocabulary' | 'timeoutMs'> & {
+  fallbackModel: string | null
+  again: () => Pick<SttOptions, 'people' | 'vocabulary'> | null
+  now?: () => number
+}): Promise<{ text: string; ms: number; model: string; failed?: string }> {
+  const { fallbackModel, again, now = Date.now, ...o } = opts
+  const two = fallbackModel && fallbackModel !== o.model ? fallbackModel : null
+  const t0 = now()
+  const hints = again()
+  if (!hints) throw new SttNotWanted()
+  let failed: string
+  try {
+    return { ...await transcribe({ ...o, ...hints, timeoutMs: two && isTranscriber(o.model) ? STT_FIRST_MS : STT_BOTH_MS }), model: o.model }
+  } catch (e) {
+    if (!two) throw e
+    failed = (e as Error).message
+  }
+  const still = again()
+  if (!still) throw new SttNotWanted()
+  try {
+    const r = await transcribe({ ...o, ...still, model: two, timeoutMs: Math.max(STT_LAST_MS, STT_BOTH_MS - (now() - t0)) })
+    return { text: r.text, ms: now() - t0, model: two, failed }
+  } catch (e) {
+    throw new Error(`${failed.slice(0, 140)}; then ${(e as Error).message.slice(0, 140)}`)   // (both reasons inside what the log keeps of one)
+  }
+}
+/** The clip was not sent, or not a second time: `again` said no. */
+export class SttNotWanted extends Error { constructor() { super('no longer wanted'); this.name = 'SttNotWanted' } }
+
 /** Phrases a speech model emits for silence or noise. Compared after normalising case and punctuation. */
 export const KNOWN_HALLUCINATIONS = [
   'thank you', 'thanks', 'thank you for watching', 'thanks for watching', 'you', 'bye', 'okay',
   'silence', 'no speech', 'inaudible', 'music', 'background noise', 'noise', 'unintelligible',
 ]
 
-/** Classify a transcript before name matching: empty, bracketed noise ("[music]"), a known hallucination, or ok. */
-export function classifyTranscript(text: string): 'ok' | 'empty' | 'noise' | 'hallucination' {
+/** Of those, what is never really said in a call: all that is held against a transcriber (isTranscriber), whose "thanks" and "okay" are real. */
+const NEVER_SAID = ['thank you for watching', 'thanks for watching', 'no speech', 'inaudible', 'background noise', 'unintelligible']
+
+/**
+ * Classify a transcript before name matching: empty, bracketed noise ("[music]"), a known hallucination, or ok.
+ * `model`: who wrote it. A transcriber invented nothing in 90 tries on silence, so its short answers are believed.
+ */
+export function classifyTranscript(text: string, model = ''): 'ok' | 'empty' | 'noise' | 'hallucination' {
   const t = text.trim()
   if (!t) return 'empty'
   if (/^[\[(<*][^\])>*]*[\])>*]$/.test(t)) return 'noise'
   const norm = t.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, '').replace(/\s+/g, ' ').trim()
   if (!norm) return 'noise'
-  if (KNOWN_HALLUCINATIONS.includes(norm)) return 'hallucination'
+  if ((isTranscriber(model) ? NEVER_SAID : KNOWN_HALLUCINATIONS).includes(norm)) return 'hallucination'
   return 'ok'
 }
 
@@ -281,6 +403,7 @@ export function ttsRequestBody(o: { model: string; text: string; style: string; 
   if (o.style) content.annotations = [{ type: 'speech_metadata', style: o.style }]
   return {
     model: o.model,
+    store: false,   // (kept for 55 days otherwise: what the bot says names people)
     input: [{ type: 'user_input', content: [content] }],
     response_format: { type: 'audio', mime_type: 'audio/l16', sample_rate: TTS_SAMPLE_RATE },
     generation_config: { speech_config: [{ voice: o.voice }] },
@@ -290,6 +413,22 @@ export function ttsRequestBody(o: { model: string; text: string; style: string; 
 
 export function interactionsUrl(stream: boolean): string {
   return `${API_ROOT}/interactions${stream ? '?alt=sse' : ''}`
+}
+
+/**
+ * A whisper is asked for in the STYLE, and the style holds for a whole request. Measured 2026-12-20 on 3.8 Flash by the share of frames with a
+ * pitch: the <whispers> tag alone, 0 of 9 whispered; "whispering" as the style, 24 of 24; "whispering" in front of the usual style, 15 of 24. So from that
+ * tag to the end is a piece of its own, in that style and nothing more.
+ */
+export const WHISPER_STYLE = 'whispering'
+export function speechPieces(text: string, style: string): { text: string; style: string }[] {
+  text = text.replace(/[<\[]whisper(?:s|ing)?[>\]]/gi, '<whispers>')   // (however it is written)
+  const m = /<whispers>/.exec(text)
+  if (!m || /whisper/i.test(style)) return [{ text, style }]
+  const before = text.slice(0, m.index).trim(), after = text.slice(m.index).trim()
+  const words = (t: string) => /[\p{L}\p{N}]/u.test(t.replace(/<[^>]*>/g, ''))
+  if (!words(after)) return [{ text, style }]
+  return words(before) ? [{ text: before, style }, { text: after, style: WHISPER_STYLE }] : [{ text, style: WHISPER_STYLE }]
 }
 
 /**
@@ -363,7 +502,7 @@ export async function synthesizeStream(opts: {
   }
   if (!res.ok) {
     clearTimeout(total); if (firstTimer) clearTimeout(firstTimer)
-    throw fail(`HTTP ${res.status}: ${(await res.text().catch(() => '')).slice(0, 300)}`)
+    throw fail(`HTTP ${res.status}: ${scrubKey(await res.text().catch(() => ''), key).slice(0, 300)}`)
   }
   const pcm = new PassThrough()
   // A mid-stream failure is reported through `done`; the stream is destroyed with it so ffmpeg's stdin ends,
@@ -379,7 +518,7 @@ export async function synthesizeStream(opts: {
     let ev: unknown
     try { ev = JSON.parse(data) } catch { return }
     const err = (ev as { error?: { message?: unknown } } | null)?.error
-    if (err) throw fail(`stream error: ${String(err.message ?? JSON.stringify(err)).slice(0, 300)}`)
+    if (err) throw fail(`stream error: ${scrubKey(String(err.message ?? JSON.stringify(err)), key).slice(0, 300)}`)
     for (const b64 of audioChunksIn(ev)) {
       const buf = Buffer.from(b64, 'base64')
       if (buf.length === 0) continue

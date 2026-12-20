@@ -254,7 +254,11 @@ describe('the bot is taught the TTS delivery format', () => {
       expect(text).toContain('Never square brackets')
       expect(text).toContain('stage directions')
       expect(text).toMatch(/one or two (spoken )?sentences/)
-      for (const t of TTS_TAGS) expect(text).toContain(`<${t}>`)
+      // (only the sounds that were heard to work, 2026-12-20: every one it names is a tag the code knows)
+      const named = [...text.matchAll(/<([a-z][a-z -]*)>/g)].map(m => m[1]!).filter(t => t !== 'channel')
+      for (const t of ['sigh', 'chuckle', 'giggle', 'gasp', 'throat-clearing', 'long pause', 'whispers']) expect(named).toContain(t)
+      for (const t of named) expect(TTS_TAGS as readonly string[]).toContain(t)
+      for (const t of ['tsk', 'laugh', 'growl']) expect(named).not.toContain(t)
     })
   }
 })

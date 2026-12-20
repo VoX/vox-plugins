@@ -25,6 +25,12 @@ export type VoiceConfig = {
   qaDays: number
   qaAudioDays: number
   sttModel: string
+  /** Asked when sttModel fails; null for none. */
+  sttFallbackModel: string | null
+  /** The bot's word list, one entry a line, # for a comment (names, games, code: what a transcriber would misspell). Read again when it changes. */
+  vocabFile: string
+  /** The env named one: its absence is then worth a word. */
+  vocabFileSet: boolean
   ttsModel: string
   ttsVoice: string
   /** One short delivery string sent as annotations[0].style; '' for none. */
@@ -94,6 +100,9 @@ export function loadVoiceConfig(env: Record<string, string | undefined>, ctx: Co
     // Measured 2026-12-18 (parent, VoX's 8 real clips): 3.5 Flash-Lite as fast as 2.5 Flash (0.77 s median)
     // and right on every clip with the name hint; 3.8 Flash-Lite TTS streams first audio at ~0.87 s.
     sttModel: env.DISCORD_VOICE_STT_MODEL?.trim() || 'gemini-3.5-flash-lite',
+    sttFallbackModel: env.DISCORD_VOICE_STT_FALLBACK !== undefined ? env.DISCORD_VOICE_STT_FALLBACK.trim() || null : 'gemini-3.5-flash-lite',
+    vocabFile: env.DISCORD_VOICE_VOCAB_FILE?.trim().replace(/^~(?=\/)/, home) || join(dirname(ctx.claudeHome), 'voice-vocabulary.txt'),
+    vocabFileSet: !!env.DISCORD_VOICE_VOCAB_FILE?.trim(),
     ttsModel: env.DISCORD_VOICE_TTS_MODEL?.trim() || 'gemini-3.8-flash-lite-tts',
     ttsVoice: env.DISCORD_VOICE_TTS_VOICE?.trim() || 'Leda',
     ttsVolume: num(env.DISCORD_VOICE_TTS_VOLUME, 1, 0, 2),

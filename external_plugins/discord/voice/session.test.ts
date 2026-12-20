@@ -331,6 +331,90 @@ describe('listening', () => {
     expect(x.kinds('outcome')[1]!.outcome).toBe('delivered')
   })
 
+  test('a transcriber: it gets the word list, its short answers are believed, and when it is down the other model hears the sentence', async () => {
+    const list = join(h().dir, 'words.txt'); writeFileSync(list, 'kaiju\nforce push # git\n')
+    const x = await joined({ DISCORD_VOICE_STT_MODEL: 'gemini-transcribe-1', DISCORD_VOICE_VOCAB_FILE: list, DISCORD_VOICE_DELIVER: 'all' })
+    x.gem.stt.push('tinyclaw is the kaiju out'); await say(x, A, 50); await x.clock.advance(2600)
+    expect(x.gem.sttWords[0]!.slice(0, 1)).toEqual(['tinyclaw']); expect(x.gem.sttWords[0]!.slice(-2)).toEqual(['kaiju', 'force push'])
+    expect(x.kinds('transcript')[0]).toMatchObject({ text: 'tinyclaw is the kaiju out', stt_model: 'gemini-transcribe-1' })
+    x.gem.stt.push('thanks'); await say(x, A, 30); await x.clock.advance(2600)
+    expect(x.kinds('outcome').map(o => o.outcome)).toEqual(['delivered', 'delivered'])
+    x.gem.stt.push(() => Promise.reject(new Error('upstream 503')), 'are you there'); await say(x, A, 30); await x.clock.advance(2600)
+    expect(x.kinds('transcript')[2]).toMatchObject({ text: 'are you there', stt_model: 'gemini-3.5-flash-lite' }); expect(x.gem.sttPrompts.at(-1)).toContain('"kaiju"')
+    expect(x.kinds('error').some(e => String(e.message ?? e.msg ?? JSON.stringify(e)).includes('heard by gemini-3.5-flash-lite instead'))).toBe(true)
+    expect(x.discord.notifications.filter(n => n.meta.voice_event === 'stt_failing').length).toBe(0)
+    // what the second model made up is not believed on the first one's word
+    x.gem.stt.push(() => Promise.reject(new Error('upstream 503')), 'thanks for watching'); x.gem.stt.push(); await say(x, A, 30); await x.clock.advance(2600)
+    expect(x.kinds('outcome').at(-1)!.outcome).toBe('dropped:hallucination')
+    // now and then is not "in a row"
+    for (let k = 0; k < 6; k++) { x.gem.stt.push(() => Promise.reject(new Error('upstream 503')), `one ${k}`); await say(x, A, 30); await x.clock.advance(2600); x.gem.stt.push(`two ${k}`); await say(x, A, 30); await x.clock.advance(2600) }
+    expect(x.discord.notifications.filter(n => n.meta.voice_event === 'stt_second_choice').length).toBe(0)
+    // it stays down: said once, not at every sentence
+    for (let k = 0; k < 6; k++) { x.gem.stt.push(() => Promise.reject(new Error('upstream 503 ' + 'x'.repeat(500))), `sentence ${k}`); await say(x, A, 30); await x.clock.advance(2600) }
+    const told = x.discord.notifications.filter(n => n.meta.voice_event === 'stt_second_choice'); expect(told.length).toBe(1)
+    expect(String(x.kinds('error').at(-1)!.message ?? JSON.stringify(x.kinds('error').at(-1)))).toContain('heard by gemini-3.5-flash-lite instead')
+  })
+
+  test('someone who opts out, or a bot that is sent away, while the first transcriber is failing: the clip is not sent again', async () => {
+    for (const end of ['optout', 'leave', 'excluded'] as const) {
+      const x = await joined({ DISCORD_VOICE_STT_MODEL: 'gemini-transcribe-1', DISCORD_VOICE_DELIVER: 'all' })
+      x.gem.stt.push(async () => { if (end === 'optout') x.rt.optout(A); else if (end === 'leave') await x.rt.callTool('voice_leave', {}); else x.rt.sessions.get(GUILD)!.policy.allowFrom = [B]; throw new Error('upstream 503') }, 'SENT AGAIN')
+      await say(x, A, 30); await x.clock.advance(2600)
+      expect([end, x.gem.sttCalls]).toEqual([end, 1]); expect(x.kinds('outcome').at(-1)!.outcome).toBe({ optout: 'dropped:optout_midway', leave: 'dropped:left', excluded: 'dropped:excluded' }[end]); expect(x.kinds('transcript').length).toBe(0)
+    }
+  })
+
+  test('who wrote it decides whether a short answer is believed: "thanks" from the second model is not', async () => {
+    const x = await joined({ DISCORD_VOICE_STT_MODEL: 'gemini-transcribe-1', DISCORD_VOICE_DELIVER: 'all' })
+    x.gem.stt.push(() => Promise.reject(new Error('upstream 503')), 'thanks'); await say(x, A, 30); await x.clock.advance(2600)
+    expect(x.kinds('outcome').at(-1)!.outcome).toBe('dropped:hallucination')
+  })
+
+  test('someone who opted out is not named to the transcriber, though the word list names them', async () => {
+    const list = join(h().dir, 'names.txt'); const x = await joined({ DISCORD_VOICE_STT_MODEL: 'gemini-transcribe-1', DISCORD_VOICE_DELIVER: 'all', DISCORD_VOICE_VOCAB_FILE: list })
+    const who = x.discord.username(B); writeFileSync(list, `${who}\nkaiju\n`)
+    x.gem.stt.push('one'); await say(x, A, 30); await x.clock.advance(2600); expect(x.gem.sttWords.at(-1)).toContain(who)
+    x.rt.optout(B); x.gem.stt.push('two'); await say(x, A, 30); await x.clock.advance(2600)
+    expect(x.gem.sttWords.at(-1)!.map(w => w.toLowerCase())).not.toContain(who.toLowerCase()); expect(x.gem.sttWords.at(-1)).toContain('kaiju')
+  })
+
+  test('someone taken off the list of speakers while their words are being transcribed is not heard', async () => {
+    const x = await joined({ DISCORD_VOICE_DELIVER: 'all' }); x.discord.access.groups[VC].allowFrom = [A, B]
+    const d = deferred(); x.gem.stt.push(() => d.promise.then(() => 'still me')); await say(x, A, 30); await x.clock.advance(1600)
+    x.discord.access.groups[VC].allowFrom = [B]; await x.clock.advance(10_000); d.resolve(); await flush(); await x.clock.advance(2600)   // (the rules are read again every 10 s)
+    expect(x.kinds('outcome').at(-1)!.outcome).toBe('dropped:excluded'); expect(x.kinds('delivery').length).toBe(0)
+  })
+
+  test('a word list that was named but is not there is reported', async () => {
+    const x = await joined({ DISCORD_VOICE_VOCAB_FILE: '/nowhere/words.txt' }); x.gem.stt.push('tinyclaw hi'); await say(x, A, 30); await x.clock.advance(2600)
+    expect(x.kinds('error').filter(e => JSON.stringify(e).includes('/nowhere/words.txt')).length).toBe(1)
+  })
+
+  test('a whisper that cannot be made is written instead, where the chat does not carry the words already', async () => {
+    for (const mirror of [true, false]) {
+      const x = h(); x.discord.access.groups[VC].voice.mirror = mirror; await x.rt.callTool('voice_join', { channel_id: VC })
+      x.gem.ttsFail = b => b.input[0].content[0].annotations[0].style === 'whispering'; const before = x.discord.posts.length
+      await x.rt.callTool('voice_speak', { text: 'stuck. <whispers> I think they like it.' }); await x.clock.advance(3000)
+      const said = x.discord.posts.slice(before).map(p => p.text)
+      expect([mirror, said]).toEqual([mirror, [mirror ? '🔊 stuck. I think they like it.' : '🔊 I think they like it.']])
+    }
+  })
+
+  test('the whisper is asked for while the line before it is still coming in; the next piece in the SAME style waits its turn', async () => {
+    const x = await joined(), d = deferred(); x.gem.ttsHold = d.promise; const n = x.gem.ttsBodies.length
+    await x.rt.callTool('voice_speak', { text: 'no. <whispers> they can hear you.' }); await flush(); expect(x.gem.ttsBodies.length - n).toBe(2)
+    d.resolve(); await x.clock.advance(3000)
+    const e = deferred(); x.gem.ttsHold = e.promise; const k = x.gem.ttsBodies.length
+    await x.rt.callTool('voice_speak', { text: 'a long line about nothing much. '.repeat(40).trim() }); await flush(); expect(x.gem.ttsBodies.length - k).toBe(1)
+    e.resolve(); await x.clock.advance(3000); expect(x.gem.ttsBodies.length - k).toBeGreaterThan(1)
+  })
+
+  test('a whisper after plain speech is two requests, the second in a whispering style', async () => {
+    const x = await joined(); await x.rt.callTool('voice_speak', { text: 'the trucks are stuck. <whispers> I think they like it.' }); await x.clock.advance(3000)
+    const sent = x.gem.ttsBodies.slice(-2).map((b: any) => [b.input[0].content[0].text, b.input[0].content[0].annotations[0].style])
+    expect(sent[0]![0]).toBe('the trucks are stuck.'); expect(sent[0]![1]).not.toContain('whisper'); expect(sent[1]![0]).toBe('<whispers> I think they like it.'); expect(sent[1]![1]).toBe('whispering')
+  })
+
   test('STT errors: dropped:stt_error, and a voice_event after 3 in a row', async () => {
     const x = await joined()
     for (let i = 0; i < 3; i++) {

@@ -24,7 +24,8 @@ import { basename, join } from 'path'
 import type { Readable } from 'stream'
 import { OggOpusWriter } from './ogg'
 import { matchName, defaultVoiceNames, validVoiceName, normalizeSpeech } from './names'
-import { classifyTranscript, stripTtsTags, synthesizeStream, transcribe, validateStyle, TtsAborted, type FetchLike, type TtsStream } from './gemini'
+import { readVocabulary, wordsFor } from './vocabulary'
+import { classifyTranscript, speechPieces, stripTtsTags, synthesizeStream, transcribeWithFallback, validateStyle, TtsAborted, type FetchLike, type TtsStream } from './gemini'
 import { playArgs, ttsArgs, transcode, clampSpeed, clampVolume, type Transcode, type FdInput } from './ffmpeg'
 import { checkPlayPath, checkPlayUrl, PLAY_DOWNLOAD_DEADLINE_MS } from './media'
 import { chunkForTts, estimateSpeechSeconds, MAX_SPEAK_CHARS } from './text'
@@ -56,6 +57,8 @@ export const RENOTICE_MIN_GAP_MS = 10 * 60_000
 export const LINK_WINDOW_MS = 60_000
 /** How long "the last person who addressed the bot" counts as the person being answered. */
 export const LAST_ADDRESSED_TTL_MS = 60_000
+/** Sentences in a row the first transcriber has to fail at before the assistant is told it is down (the second one hid it). */
+const FIRST_STT_FAILS = 5
 export const JOIN_WAIT_MS = 20_000
 export const JOIN_RETRY_DELAYS = [5_000, 15_000]   // DAVE handshake fails → retry twice (plan §2.8)
 export const TICK_MS = 10_000
@@ -252,6 +255,7 @@ export class VoiceSession {
   private notReadySince: number | null = null
   private decryptErrors: number[] = []
   private sttFails = 0
+  private firstSttFails = 0
   private noise = new Map<string, Array<{ at: number; bad: boolean }>>()
   /** What the bot is saying or just said, for the echo guard. */
   private spoken: Array<{ responseId: string; text: string; from: number; to: number | null }> = []
@@ -777,14 +781,22 @@ export class VoiceSession {
   }
 
   private async transcribeOne(id: string, userId: string, start: number, end: number, audio: Buffer): Promise<void> {
-    let text: string, ms: number
+    let text: string, ms: number, model: string
     try {
-      const r = await transcribe({ fetch: this.ctx.fetch, keyFile: this.ctx.config.keyFile, model: this.ctx.config.sttModel, audio, botNames: this.names(), people: this.peopleNames(userId) })
-      text = r.text; ms = r.ms
+      const c = this.ctx.config
+      const r = await transcribeWithFallback({ fetch: this.ctx.fetch, keyFile: c.keyFile, model: c.sttModel, fallbackModel: c.sttFallbackModel, audio, botNames: this.names(),
+        // (asked before the clip is sent, and again before it is sent to the second model)
+        again: () => this.ctx.optedOut(userId) || this.stopped() || !voiceSpeakerAllowed(this.policy, userId) ? null : { people: this.peopleNames(userId), vocabulary: this.vocabulary() } })
+      text = r.text; ms = r.ms; model = r.model
       this.sttFails = 0
+      if (!r.failed) this.firstSttFails = 0
+      else if (!this.ctx.optedOut(userId)) {
+        this.error('stt', `heard by ${r.model} instead: ${r.failed}`, id)
+        if (++this.firstSttFails === FIRST_STT_FAILS) this.ctx.voiceEvent(this.channelId, 'stt_second_choice', `${c.sttModel} has failed ${FIRST_STT_FAILS} times in a row in <#${this.channelId}>; ${r.model} is transcribing instead (${r.failed.slice(0, 200)})`)
+      }
     } catch (e) {
       if (this.ctx.optedOut(userId)) { this.ctx.qa.deleteAudio(id); this.qa('outcome', { id, user_id: userId, outcome: 'dropped:optout_midway' }); return }
-      const st = this.stopped()
+      const st = this.stopped() ?? (voiceSpeakerAllowed(this.policy, userId) ? null : 'dropped:excluded')
       if (st) { this.qa('outcome', { id, user_id: userId, outcome: st }); return }
       this.qa('outcome', { id, user_id: userId, outcome: 'dropped:stt_error' })
       this.error('stt', (e as Error).message, id)
@@ -794,18 +806,18 @@ export class VoiceSession {
     // Opted out, left, or listening turned off while this was in flight: no transcript, nothing delivered,
     // and an opted-out person's audio is deleted too.
     if (this.ctx.optedOut(userId)) { this.ctx.qa.deleteAudio(id); this.qa('outcome', { id, user_id: userId, outcome: 'dropped:optout_midway' }); return }
-    const st = this.stopped()
+    const st = this.stopped() ?? (voiceSpeakerAllowed(this.policy, userId) ? null : 'dropped:excluded')
     if (st) { this.qa('outcome', { id, user_id: userId, outcome: st }); return }
     this.recentStt.push(ms); if (this.recentStt.length > 50) this.recentStt.shift()
     const until = this.followupUntil(userId)
     const inFollowup = until !== null && start <= until
-    let cls = classifyTranscript(text)
+    let cls = classifyTranscript(text, model)
     // "Okay." answering "want me to restart it?" is an answer, not an STT hallucination.
     if (cls === 'hallucination' && inFollowup) cls = 'ok'
     const m = matchName(text, this.names())
     const followup = m.verdict !== 'addressed' && inFollowup
     this.qa('transcript', {
-      id, user_id: userId, text, stt_ms: ms,
+      id, user_id: userId, text, stt_ms: ms, stt_model: model,
       addressed: m.verdict === 'addressed' ? `name:${m.name}:${m.score}` : followup ? 'followup' : 'none',
       near_miss: m.verdict === 'near_miss' ? { window: m.window, name: m.name, score: m.score } : null,
       match_at: m.at, match_words: m.window ? m.window.split(' ').length : 0, words: m.words,
@@ -891,7 +903,7 @@ export class VoiceSession {
     // Fail fast on a style that is really a paragraph of direction: the TTS models read such text aloud.
     const style = validateStyle(a.style ?? this.ctx.config.ttsStyle)
     const t0 = this.ctx.now()
-    const chunks = chunkForTts(text, TTS_STREAM_CHUNK_CHARS)
+    const chunks = speechPieces(text, style).flatMap(p => chunkForTts(p.text, TTS_STREAM_CHUNK_CHARS).map(t => ({ text: t, style: p.style })))
     const resp = this.noteResponse({ tool: a.internal ? 'notice' : 'voice_speak', text, inReplyTo: a.inReplyTo ?? null, toUserId: a.toUserId ?? null, realReplyTo: a.internal ? 'notice' : null })
     const answering = a.internal ? null : a.toUserId ?? resp.toUserId ?? this.recentAddressed()
     if (a.interrupt) this.stop('interrupt', 'speech')
@@ -904,7 +916,7 @@ export class VoiceSession {
       ? this.ctx.discord.postText(this.channelId, fitMessage(`🔊 ${spoken}`)).then(() => true, e => { this.error('mirror', (e as Error).message); return false })
       : Promise.resolve(false)
     const voice = a.voice?.trim() || this.ctx.config.ttsVoice
-    const synth = (t: string) => synthesizeStream({ fetch: this.ctx.fetch, keyFile: this.ctx.config.keyFile, model: this.ctx.config.ttsModel, voice, text: t, style })
+    const synth = (p: { text: string; style: string }) => synthesizeStream({ fetch: this.ctx.fetch, keyFile: this.ctx.config.keyFile, model: this.ctx.config.ttsModel, voice, text: p.text, style: p.style })
     let first: TtsStream
     try {
       first = await synth(chunks[0]!)
@@ -942,6 +954,8 @@ export class VoiceSession {
     // the playback is marked tts_error, and the error is logged once.
     const chunkFailed = (i: number, e: unknown) => {
       if (e instanceof TtsAborted || cancelled) return
+      // (nothing in the chat says it otherwise, and the tool has already answered "queued")
+      if (!this.policy.settings.mirror && !a.internal) void this.ctx.discord.postText(this.channelId, fitMessage(`🔊 ${stripTtsTags(chunks.slice(i).map(c => c.text).join(' '))}`)).catch(() => {})
       this.error('tts', `chunk ${i + 1}/${chunks.length}: ${(e as Error)?.message ?? e}`)
       if (!pb.interruptedBy) pb.interruptedBy = 'tts_error'
       cancel()
@@ -953,7 +967,8 @@ export class VoiceSession {
       let ready: Promise<TtsStream>
       if (i === 0) ready = Promise.resolve(first)
       else {
-        ready = prevDone.then(() => {
+        // (a piece in another style, a whisper, is asked for at once: waiting for a short one before it left a hole between them)
+        ready = (c.style !== chunks[i - 1]!.style ? Promise.resolve() : prevDone).then(() => {
           if (cancelled || pb.written) throw new TtsAborted('cancelled')
           return synth(c).then(st => {
             streams.push(st); count(st)
@@ -1324,6 +1339,14 @@ export class VoiceSession {
     const rest = [...known.keys()].filter(id => !here.includes(id)).reverse()   // (the newest first: the list is cut at 40)
     return [...here, ...rest].filter(id => !this.ctx.optedOut(id))
       .flatMap(id => known.get(id) ?? [this.ctx.discord.username(id)]).filter(n => !/^\d+$/.test(n))
+  }
+
+  /** The word list, without the names of those who have opted out (a list may well have a part for people). */
+  private vocabulary(): string[] {
+    const c = this.ctx.config
+    const known = new Map(this.ctx.discord.knownPeople(this.guildId).map(p => [p.id, p.names]))
+    const gone = [...new Set([...known.keys(), ...this.humansPresent()])].filter(id => this.ctx.optedOut(id))
+    return wordsFor(readVocabulary(c.vocabFile, m => this.error('vocabulary', m), c.vocabFileSet), id => this.ctx.optedOut(id), gone.flatMap(id => [...known.get(id) ?? [], this.ctx.discord.username(id)]))
   }
 
   humansPresent(): string[] {

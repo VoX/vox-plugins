@@ -5,17 +5,20 @@
 
 import { fileURLToPath } from 'url'
 import { EFFECTS } from './effects'
-import { TTS_TAGS } from './gemini'
 
 /** The report command, as an absolute path: Claude's cwd is not the plugin dir. */
 export const QA_REPORT_CLI = fileURLToPath(new URL('../tools/voice-qa-report.ts', import.meta.url))
 
 /** How to direct the delivery, taught in both the tool description and the instructions. */
+// Measured 2026-12-20 on 3.8 Flash TTS with a designed voice (a blind listener, six takes of each tag): the sounds named here came out right 4 to
+// 6 times of 6, laugh / snort / sneeze / tsk / growl / hiss / cheer / cry and the rest 0 to 2. Written as words, ugh to uh below sounded like a person every time.
+// <short pause> left the same gap as a full stop, <long pause> 0.9 s. The default style was preferred to none 21 to 3.
 export const SPEECH_FORMAT =
-  'Delivery: `style` is ONE short phrase for the whole line (e.g. "dry deadpan, a little weary, quick"), or omit it for the default; no age, gender, name or accent. ' +
-  'Put moments IN the text, in ANGLE brackets, exactly where they happen: "<sigh> fine. <short pause> it is FOUR." CAPITALISE a word to stress it; use ... and -- for hesitation. ' +
-  'Never square brackets, never stage directions or notes in the text (they are read aloud). ' +
-  `Tags: ${TTS_TAGS.map(t => `<${t}>`).join(' ')}.`
+  'Delivery: leave `style` out unless this line needs one of its own (the default suits the voice); then ONE short phrase, e.g. "flat and clipped" or "sudden alarm, speaking rapidly"; no age, gender, name or accent. It holds for the whole text: for a change of mood make two calls. ' +
+  'Sounds go IN the text, in ANGLE brackets, exactly where they happen: "<sigh> fine. <long pause> it is FOUR of them." These work: <sigh> <chuckle> <giggle> <gasp> <throat-clearing>, and <long pause> for about a second (<short pause> does nothing: a full stop is as long). ' +
+  'Other sounds work best written as words: ugh, tsk tsk, pfft, heh, hmph, shh, mhm, phew, uh. A whisper starts at <whispers> and lasts to the end of the text. ' +
+  'CAPITALISE a word to stress it (it is lost on the last word of a sentence); use ... and -- for hesitation. ' +
+  'Never square brackets, never stage directions or notes in the text (they are read aloud).'
 
 const effects = (more: string) => ({
   type: 'object', additionalProperties: false, description: `Any of these, together if you like; 0 = off. ${more} "Slowed and reverb" is speed 0.85, pitch -3, reverb 0.35; "nightcore" is speed 1.25, pitch 4.`,
