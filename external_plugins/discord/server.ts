@@ -2495,6 +2495,28 @@ async function summarizeViaHaiku(text: string): Promise<string | null> {
   }
 }
 
+// --- a harness other than Claude Code (DISCORD_HARNESS_CMD) ------------------------------------
+// This plugin also runs under bridges that put another model behind it (elmoclaw: Grok). /usage, /status
+// and /login are the three commands that talk about the model's account, and everything below them assumes
+// Claude's. With DISCORD_HARNESS_CMD set they run `<cmd> usage|status|login` instead and show what it
+// prints, and the Claude credential watcher stays off. Unset, nothing changes.
+const HARNESS_CMD = process.env.DISCORD_HARNESS_CMD?.trim() ?? ''
+const HARNESS_NAME = process.env.DISCORD_HARNESS_NAME?.trim() || 'the model'
+const HARNESS_TIMEOUT_MS = 45_000
+
+async function askHarness(word: 'usage' | 'status' | 'login'): Promise<string> {
+  // The child gets what a script needs and not the bot token.
+  const { DISCORD_BOT_TOKEN: _token, ...env } = process.env
+  const proc = Bun.spawn([HARNESS_CMD, word], { env, stdin: 'ignore', stdout: 'pipe', stderr: 'ignore' })
+  const timer = setTimeout(() => proc.kill(), HARNESS_TIMEOUT_MS)
+  try {
+    const out = (await new Response(proc.stdout).text()).trim()
+    const code = await proc.exited
+    if (out) return out
+    return code === 0 ? `${word}: nothing to report.` : `${word} is not available right now.`
+  } finally { clearTimeout(timer) }
+}
+
 // ISO-8601 timestamp -> compact "1h05m" / "3d8h" / "now" relative to now.
 // Day-aware (7d windows reset days out, where formatElapsed would show "80h").
 function usageResetIn(iso: unknown): string {
@@ -2540,6 +2562,7 @@ const USAGE_CACHE_TTL_MS = 60_000
 const usageCache = makeTtlCache<{ ok: true; data: Record<string, any> } | { ok: false; message: string }>(USAGE_CACHE_TTL_MS)
 
 async function buildUsageReply(): Promise<string> {
+  if (HARNESS_CMD) return askHarness('usage')
   const fetched = await usageCache.get(fetchUsage)
   if (!fetched.ok) return fetched.message
   return renderUsage(fetched.data)
@@ -2749,6 +2772,7 @@ function formatElapsed(ms: number): string {
 }
 
 async function buildStatusReply(): Promise<string> {
+  if (HARNESS_CMD) return askHarness('status')
   const path = await resolveActiveTranscript()
   if (!path) return 'not seeing an active claude session transcript anywhere'
   const lines = await tailJsonlLines(path, 30).catch(() => [] as string[])
@@ -3192,6 +3216,11 @@ client.on('interactionCreate', async (interaction: Interaction) => {
       }
       const code = interaction.options.getString('code')?.trim() ?? ''
       await interaction.deferReply({ flags: MessageFlags.Ephemeral }).catch(() => {})
+      if (HARNESS_CMD) {
+        const text = await askHarness('login').catch(e => `login failed: ${safeSlice(String(e), 200)}`)
+        await interaction.editReply({ content: safeSlice(text, 1900) }).catch(() => {})
+        return
+      }
 
       // Step 2: finish an attempt that is already waiting on its code.
       if (code) {
@@ -3822,12 +3851,21 @@ const BASE_SLASH_COMMANDS = [
 ] as const
 
 // With voice off this IS the base list, unchanged. With voice on: /voice, plus a `voice` option on /access.
-const SLASH_COMMANDS = voice && voiceMod
+// Under another harness the account commands say whose account they mean, and /login takes no code.
+const HARNESS_SLASH_COMMANDS: Record<string, { name: string; description: string; type: number }> = {
+  usage: { name: 'usage', description: `Show how much of this bot's ${HARNESS_NAME} plan is used`, type: 1 },
+  login: { name: 'login', description: `Owner-only: sign this bot in to ${HARNESS_NAME} again`, type: 1 },
+}
+type SlashCommand = { readonly name: string; readonly description: string; readonly type: number; readonly options?: readonly unknown[] }
+const OWN_SLASH_COMMANDS: readonly SlashCommand[] = HARNESS_CMD
+  ? BASE_SLASH_COMMANDS.map(c => HARNESS_SLASH_COMMANDS[c.name] ?? c)
+  : BASE_SLASH_COMMANDS
+const SLASH_COMMANDS: readonly SlashCommand[] = voice && voiceMod
   ? [
-      ...BASE_SLASH_COMMANDS.map(c => (c.name === 'access' ? { ...c, options: [...c.options, voiceMod!.ACCESS_VOICE_OPTION] } : c)),
+      ...OWN_SLASH_COMMANDS.map(c => (c.name === 'access' ? { ...c, options: [...(c.options ?? []), voiceMod!.ACCESS_VOICE_OPTION] } : c)),
       voiceMod.VOICE_SLASH_COMMAND,
     ]
-  : BASE_SLASH_COMMANDS
+  : OWN_SLASH_COMMANDS
 
 async function syncSlashCommands(appId: string): Promise<void> {
   try {
@@ -3879,7 +3917,7 @@ client.once('ready', c => {
   try { unlinkSync(EXIT_STAMP) } catch { /* absent = nothing to clear */ }
   startWatchdog()
   startPresenceWatcher()
-  startAuthWatch()          // independent of the presence flags — see startAuthWatch
+  if (!HARNESS_CMD) startAuthWatch()   // independent of the presence flags — see startAuthWatch
   void syncSlashCommands(c.user.id)
   // Voice: QA retention, the digest, and the restart rejoin rule. A no-op with voice off.
   void voice?.onReady().catch(e => process.stderr.write(`discord channel: voice onReady: ${e}\n`))

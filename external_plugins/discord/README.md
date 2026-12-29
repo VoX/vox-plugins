@@ -253,6 +253,15 @@ Environment=VOX_PLUGINS_ENABLED=1
 
 Any other `claude` session on the box stays inert automatically.
 
+## Under another harness (`DISCORD_HARNESS_CMD`)
+
+The plugin also works behind a bridge that puts a model other than Claude behind it: the bridge is the MCP client, takes
+the `notifications/claude/channel` messages and calls the tools. `/usage`, `/status` and `/login` then have to talk about
+that model's account, so with `DISCORD_HARNESS_CMD=/path/to/command` they run `<command> usage|status|login` and show what
+it prints (45 s at most; `/login` stays owner-only and loses its `code` option). `DISCORD_HARNESS_NAME` is the name used in
+the command descriptions. The watcher for Claude's own login stays off. The command does not get `DISCORD_BOT_TOKEN`.
+Unset, which is the normal case, nothing changes.
+
 ## Permission prompts
 
 Tool calls that trigger `permission_request` notifications get a Discord
@@ -409,6 +418,10 @@ portal; if Discord refuses, the error says so and a prefix `query` works
 without it.
 
 ## Changelog
+
+### 0.9.15 (2026-12-29): other harnesses
+
+`DISCORD_HARNESS_CMD` and `DISCORD_HARNESS_NAME`, see "Under another harness".
 
 ### 0.9.13 (2026-12-29): an open mic beside a keyboard
 
