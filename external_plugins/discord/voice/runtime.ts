@@ -55,6 +55,12 @@ export function rejoinDecision(e: RejoinEntry, attemptedAt: number | null | unde
   return 'rejoin'
 }
 
+/** voice_ignore: until when (null = until undone), why, and whom, for voice_status. */
+type Ignore = { until: number | null; reason: string; name: string }
+const IGNORE_DEFAULT_MIN = 60
+const IGNORE_MAX_MIN = 30 * 24 * 60
+const SNOWFLAKE = /^\d{15,21}$/
+
 export type RuntimeDeps = {
   config: VoiceConfig
   lib: VoiceLib
@@ -99,6 +105,8 @@ export class VoiceRuntime {
   private uttSeq = 0
   private respSeq = 0
   private optouts = new Set<string>()
+  /** Whom the assistant has chosen not to hear (voice_ignore), and until when (null = until it says otherwise). */
+  private ignores = new Map<string, Ignore>()
   private noticeShown = new Map<string, NoticeEntry>()
   /** Set when optouts.json could not be read: nobody is listened to until the owner fixes it. */
   private optoutsBroken: string | null = null
@@ -110,6 +118,7 @@ export class VoiceRuntime {
   private turns: TurnObserver | null
   private stateFile: string
   private optoutFile: string
+  private ignoreFile: string
   private usageFile: string
   private repeats: unknown[] = []
   /** Guilds whose dropped connection is being mended. Deleting an entry cancels it. */
@@ -128,8 +137,10 @@ export class VoiceRuntime {
     this.stateDirPath = ensureQaDir(deps.stateDir ?? deps.config.stateDir, 'state', 'DISCORD_VOICE_STATE_DIR')
     this.stateFile = join(this.stateDirPath, 'voice.json')
     this.optoutFile = join(this.stateDirPath, 'optouts.json')
+    this.ignoreFile = join(this.stateDirPath, 'ignored.json')
     this.usageFile = join(dir, 'usage.json')
     this.loadOptouts(join(dir, 'optouts.json'))
+    this.loadIgnores()
     this.usage = this.readUsage()
     this.turns = deps.presenceFile ? new TurnObserver(deps.presenceFile, () => deps.discord.health().quota_alarm, this.now) : null
   }
@@ -207,6 +218,7 @@ export class VoiceRuntime {
         if (what !== 'all' && what !== 'speech' && what !== 'sounds') throw new Error(`what must be "sound", "sounds", "speech" or "all", got ${JSON.stringify(what)}`)
         return `stopped${what === 'all' ? '' : ` ${what}`}; cleared ${s.stop('voice_stop', what === 'all' ? undefined : what)}`
       }
+      case 'voice_ignore': return this.ignore(args)
       default: throw new Error(`unknown voice tool ${name}`)
     }
   }
@@ -291,6 +303,7 @@ export class VoiceRuntime {
       now: this.now,
       ...this.timers,
       optedOut: u => this.optouts.has(u),
+      ignored: u => this.isIgnored(u),
       capReached: () => this.capReached(),
       userCapReached: u => this.userCapReached(u),
       addUsage: (u, ms) => this.addUsage(u, ms),
@@ -370,11 +383,15 @@ export class VoiceRuntime {
     const had = this.optouts.has(userId)
     this.optouts.add(userId)
     this.writeJson(this.optoutFile, [...this.optouts])
-    for (const s of this.sessions.values()) s.dropUser(userId)
-    const keep: SttJob[] = []
-    for (const j of this.sttQueue) { if (j.userId === userId) j.drop('dropped:optout_midway'); else keep.push(j) }
-    this.sttQueue = keep
+    this.dropUser(userId, 'dropped:optout_midway')
     return !had
+  }
+
+  private dropUser(userId: string, outcome: string): void {
+    for (const s of this.sessions.values()) s.dropUser(userId, outcome)
+    const keep: SttJob[] = []
+    for (const j of this.sttQueue) { if (j.userId === userId) j.drop(outcome); else keep.push(j) }
+    this.sttQueue = keep
   }
 
   optin(userId: string): boolean {
@@ -384,6 +401,61 @@ export class VoiceRuntime {
   }
 
   isOptedOut(userId: string): boolean { return this.optouts.has(userId) }
+
+  // ── voice_ignore ──────────────────────────────────────────────────────────────────────────────────
+
+  /** Unreadable means nobody is ignored: unlike an opt-out this is a convenience, and hearing somebody again is the safe mistake. */
+  private loadIgnores(): void {
+    if (!existsSync(this.ignoreFile)) return
+    try {
+      const list = JSON.parse(readFileSync(this.ignoreFile, 'utf8')) as Record<string, Partial<Ignore>>
+      if (!list || typeof list !== 'object' || Array.isArray(list)) throw new Error('not an object')
+      for (const [id, e] of Object.entries(list)) {
+        if (!SNOWFLAKE.test(id) || !e || !(e.until === null || typeof e.until === 'number')) continue
+        this.ignores.set(id, { until: e.until, reason: typeof e.reason === 'string' ? e.reason : '', name: typeof e.name === 'string' ? e.name : id })
+      }
+    } catch (e) { this.deps.log(`voice: ${this.ignoreFile} is unreadable (${(e as Error).message}); nobody is ignored`) }
+  }
+
+  isIgnored(userId: string): boolean {
+    const e = this.ignores.get(userId)
+    return e !== undefined && (e.until === null || this.now() < e.until)
+  }
+
+  private ignore(args: Record<string, unknown>): string {
+    const id = String(args.user_id ?? '').trim().replace(/^<@!?(\d+)>$/, '$1')
+    if (!SNOWFLAKE.test(id)) throw new Error(`user_id must be a Discord user id, got ${JSON.stringify(args.user_id)}; voice_status and the messages say who is who`)
+    if (id === this.deps.discord.botUserId()) throw new Error('that is you')
+    const name = this.deps.discord.username(id)
+    if (args.on === false) {
+      const was = this.isIgnored(id)
+      this.ignores.delete(id)
+      this.saveIgnores()
+      for (const s of this.sessions.values()) s.heardAgain(id)
+      if (was) this.qa.write('session', { reason: 'ignore_off' })
+      return (was ? `you hear ${name} again` : `you were not ignoring ${name}`) + (this.optouts.has(id) ? ' (but they have opted out themselves: that stands)' : '')
+    }
+    const { minutes, permanent } = args
+    if (permanent === true && minutes !== undefined && minutes !== null) throw new Error('either minutes or permanent, not both')
+    const m = minutes ?? IGNORE_DEFAULT_MIN
+    if (typeof m !== 'number' || !Number.isFinite(m) || m < 1 || m > IGNORE_MAX_MIN) throw new Error(`minutes must be 1 to ${IGNORE_MAX_MIN}, got ${JSON.stringify(minutes)}; for longer use permanent: true`)
+    const until = permanent === true ? null : this.now() + Math.round(m * 60_000)
+    this.ignores.set(id, { until, reason: typeof args.reason === 'string' ? args.reason.replace(/\s+/g, ' ').trim().slice(0, 200) : '', name })
+    this.saveIgnores()
+    this.dropUser(id, 'dropped:ignored')
+    this.qa.write('session', { reason: 'ignore_on' })
+    return `you no longer hear ${name} in any voice channel, ${until === null ? 'until you call voice_ignore with on: false' : `until ${this.clock(until)}`}. Everyone else is still heard. They have not been told, and can still write to you.`
+  }
+
+  /** Those that have run out are forgotten here, so the file does not grow. */
+  private saveIgnores(): void {
+    for (const id of [...this.ignores.keys()]) if (!this.isIgnored(id)) this.ignores.delete(id)
+    this.writeJson(this.ignoreFile, Object.fromEntries(this.ignores))
+  }
+
+  private clock(at: number): string {
+    return `${new Date(at).toISOString().slice(0, 16).replace('T', ' ')} UTC (in ${Math.max(1, Math.round((at - this.now()) / 60_000))} min)`
+  }
 
   /** The /voice slash command. Anyone may run it; it only ever acts on the caller. */
   async slash(userId: string, action: string, guildId: string | null): Promise<string> {
@@ -441,6 +513,8 @@ export class VoiceRuntime {
         ...(s.recentErrors.length ? [`  recent errors:`, ...s.recentErrors.slice(-3).map(e => `    ${e}`)] : []),
       )
     }
+    const ignored = [...this.ignores].filter(([id]) => this.isIgnored(id))
+    if (ignored.length) lines.push(`ignored by you (voice_ignore): ${ignored.map(([id, e]) => `${e.name} [${id}] ${e.until === null ? 'until you undo it' : `until ${this.clock(e.until)}`}${e.reason ? `: ${e.reason}` : ''}`).join('; ')}`)
     lines.push(`transcribed today: ${this.minutesToday()} of ${this.config.dailyMinutes} min; opted out: ${this.optouts.size}; STT queue: ${this.sttQueue.length} (+${this.sttRunning} running)`)
     if (!this.keyConfigured()) lines.push('Gemini key file: NOT configured (DISCORD_VOICE_KEY_FILE) — no TTS, no listening')
     return lines.join('\n')

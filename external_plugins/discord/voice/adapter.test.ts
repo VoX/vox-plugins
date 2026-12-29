@@ -122,7 +122,7 @@ describe('real @discordjs/voice, no network', () => {
       client, hooks: {} as any, env: { DISCORD_VOICE: '1', DISCORD_VOICE_QA_DIR: join(dir, 'qa') },
       claudeHome: join(dir, '.claude'), stateDir: join(dir, 'state'), presenceFile: null, pluginDir: join(import.meta.dir, '..'), log: () => {},
     })
-    expect(rt.toolDefs.map(t => t.name)).toEqual(['voice_join', 'voice_leave', 'voice_status', 'voice_speak', 'voice_play', 'voice_adjust', 'voice_stop'])
+    expect(rt.toolDefs.map(t => t.name)).toEqual(['voice_join', 'voice_leave', 'voice_status', 'voice_speak', 'voice_play', 'voice_adjust', 'voice_stop', 'voice_ignore'])
     expect(rt.status()).toContain('not in any voice channel')
     await expect(rt.callTool('voice_join', { channel_id: '123456789012345678' })).rejects.toThrow('not found')
   })

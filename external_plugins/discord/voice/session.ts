@@ -109,6 +109,8 @@ export type SessionCtx = {
   clearRepeat(t: unknown): void
   sleep(ms: number): Promise<void>
   optedOut(userId: string): boolean
+  /** The assistant has chosen not to hear this person for now (voice_ignore). */
+  ignored(userId: string): boolean
   capReached(): boolean
   userCapReached(userId: string): boolean
   addUsage(userId: string, ms: number): void
@@ -161,7 +163,7 @@ type OpenUtt = {
   botCheck: Promise<boolean> | null
 }
 
-type UnsubReason = 'optout' | 'cap' | 'user_cap' | 'excluded' | 'no_notice'
+type UnsubReason = 'optout' | 'ignored' | 'cap' | 'user_cap' | 'excluded' | 'no_notice'
 type Unsub = { userId: string; startedAt: number; reason: UnsubReason; timer: unknown }
 
 /** told: what the assistant was last told; here: where they are; at: when it was told. */
@@ -542,6 +544,7 @@ export class VoiceSession {
     if (this.open.has(userId)) return
     if (this.ctx.optedOut(userId)) { this.trackUnsubscribed(userId, 'optout'); return }
     if (this.ctx.discord.isBotCached(userId) === true) return
+    if (this.ctx.ignored(userId)) { this.trackUnsubscribed(userId, 'ignored'); return }
     if (!voiceSpeakerAllowed(this.policy, userId)) { this.trackUnsubscribed(userId, 'excluded'); return }
     if (!this.noticeShownTo(userId)) {
       this.trackUnsubscribed(userId, 'no_notice')
@@ -635,11 +638,10 @@ export class VoiceSession {
     this.unsub.set(userId, { userId, startedAt: this.ctx.now(), reason, timer: null })
   }
 
-  private closeUnsubscribed(userId: string): void {
+  private closeUnsubscribed(userId: string, end = this.ctx.now() - this.ctx.config.silenceMs): void {
     const un = this.unsub.get(userId)
     if (!un) return
     this.unsub.delete(userId)
-    const end = this.ctx.now() - this.ctx.config.silenceMs
     const duration = Math.max(0, end - un.startedAt)
     if (un.reason === 'optout') {
       // Opted out: user id, start, length. No transcript, no STT call, no utterance record.
@@ -652,11 +654,29 @@ export class VoiceSession {
     }
   }
 
-  /** Opt-out arrived: destroy any open stream (its close records dropped:optout_midway) and drop held fragments. */
-  dropUser(userId: string): void {
+  /** Opt-out (or voice_ignore) arrived: destroy any open stream (its close records why) and drop held fragments. */
+  dropUser(userId: string, outcome = 'dropped:optout_midway'): void {
     const u = this.open.get(userId)
-    if (u) { try { u.stream.destroy() } catch {} ; this.closeUtterance(u) }
-    this.planner.dropUser(userId, 'dropped:optout_midway')
+    if (u) {
+      try { u.stream.destroy() } catch {}
+      this.closeUtterance(u)
+      // An open stream is a mic that is sending, and Discord does not announce that one again: note that it still is.
+      if (outcome === 'dropped:ignored') this.trackUnsubscribed(userId, 'ignored')
+    }
+    this.planner.dropUser(userId, outcome)
+  }
+
+  /** No longer ignored: if they are talking right now, listen from here on. Nothing would announce it. */
+  heardAgain(userId: string): void {
+    const un = this.unsub.get(userId)
+    if (un?.reason !== 'ignored' || un.timer !== null) return
+    this.closeUnsubscribed(userId, this.ctx.now())
+    this.onSpeakingStart(userId)
+  }
+
+  /** Why this person's speech may not be used, though the session is listening; null = it may. */
+  private barred(userId: string): string | null {
+    return this.ctx.ignored(userId) ? 'dropped:ignored' : voiceSpeakerAllowed(this.policy, userId) ? null : 'dropped:excluded'
   }
 
   private closeUtterance(u: OpenUtt): void {
@@ -694,7 +714,7 @@ export class VoiceSession {
     let outcome: string | null = null
     if (this.ctx.optedOut(u.userId)) outcome = 'dropped:optout_midway'
     else if (this.stopped()) outcome = this.stopped()
-    else if (!voiceSpeakerAllowed(this.policy, u.userId)) outcome = 'dropped:excluded'   // an open mic outlives a policy change
+    else if (this.barred(u.userId)) outcome = this.barred(u.userId)   // an open mic outlives a policy change
     else if (u.decryptError) outcome = 'dropped:decrypt'
     else if (silent) outcome = 'dropped:silence'
     else if (durationMs < MIN_UTTERANCE_MS) outcome = 'dropped:short'
@@ -821,7 +841,7 @@ export class VoiceSession {
       const c = this.ctx.config
       const r = await transcribeWithFallback({ fetch: this.ctx.fetch, keyFile: c.keyFile, model: c.sttModel, fallbackModel: c.sttFallbackModel, audio, botNames: this.names(),
         // (asked before the clip is sent, and again before it is sent to the second model)
-        again: () => this.ctx.optedOut(userId) || this.stopped() || !voiceSpeakerAllowed(this.policy, userId) ? null : { people: this.peopleNames(userId), vocabulary: this.vocabulary() } })
+        again: () => this.ctx.optedOut(userId) || this.stopped() || this.barred(userId) ? null : { people: this.peopleNames(userId), vocabulary: this.vocabulary() } })
       text = r.text; ms = r.ms; model = r.model
       this.sttFails = 0
       if (!r.failed) this.firstSttFails = 0
@@ -831,7 +851,7 @@ export class VoiceSession {
       }
     } catch (e) {
       if (this.ctx.optedOut(userId)) { this.ctx.qa.deleteAudio(id); this.qa('outcome', { id, user_id: userId, outcome: 'dropped:optout_midway' }); return }
-      const st = this.stopped() ?? (voiceSpeakerAllowed(this.policy, userId) ? null : 'dropped:excluded')
+      const st = this.stopped() ?? this.barred(userId)
       if (st) { this.qa('outcome', { id, user_id: userId, outcome: st }); return }
       this.qa('outcome', { id, user_id: userId, outcome: 'dropped:stt_error' })
       this.error('stt', (e as Error).message, id)
@@ -841,7 +861,7 @@ export class VoiceSession {
     // Opted out, left, or listening turned off while this was in flight: no transcript, nothing delivered,
     // and an opted-out person's audio is deleted too.
     if (this.ctx.optedOut(userId)) { this.ctx.qa.deleteAudio(id); this.qa('outcome', { id, user_id: userId, outcome: 'dropped:optout_midway' }); return }
-    const st = this.stopped() ?? (voiceSpeakerAllowed(this.policy, userId) ? null : 'dropped:excluded')
+    const st = this.stopped() ?? this.barred(userId)
     if (st) { this.qa('outcome', { id, user_id: userId, outcome: st }); return }
     this.recentStt.push(ms); if (this.recentStt.length > 50) this.recentStt.shift()
     const until = this.followupUntil(userId)
@@ -1365,7 +1385,7 @@ export class VoiceSession {
   /** "alice", or "alice (muted)" / "alice (deafened)". */
   labelled(userId: string): string {
     const a = this.ctx.discord.audioState(this.guildId, userId)
-    return this.ctx.discord.username(userId) + (a ? ` (${a})` : '')
+    return this.ctx.discord.username(userId) + (a ? ` (${a})` : '') + (this.ctx.ignored(userId) ? ' (ignored by you)' : '')
   }
 
   /** Names that may come up, for the transcriber: who is here first, then others known in the server. Not who opted out. */
@@ -1469,6 +1489,8 @@ export class VoiceSession {
       if (now - this.notReadySince >= CONN_STUCK_MS) { void this.leave('connection_lost').catch(e => this.error('leave', String((e as Error)?.message ?? e))); return }
     } else this.notReadySince = null
     if (!this.ctx.capReached()) this.capNotified = false
+    // Those whose voice_ignore has run out while their mic was sending.
+    for (const un of [...this.unsub.values()]) if (un.reason === 'ignored' && !this.ctx.ignored(un.userId)) this.heardAgain(un.userId)
     // A stream the library never ended (should not happen; the cap is 60 s) is closed here.
     for (const u of [...this.open.values()]) if (!u.waiting && now - u.startedAt > 65_000) { try { u.stream.destroy() } catch {} ; this.closeUtterance(u) }
     // Notices are refreshed before they lapse, so a long session never silently stops listening to someone.
@@ -1483,7 +1505,7 @@ export class VoiceSession {
 
   /** Post a (re)notice for one person: a late joiner, someone whose notice lapsed. Rate-limited per person. */
   private async renotice(userId: string): Promise<void> {
-    if (this.left || !this.listening || this.ctx.optedOut(userId)) return
+    if (this.left || !this.listening || this.ctx.optedOut(userId) || this.ctx.ignored(userId)) return
     const last = this.renoticeAt.get(userId)
     if (last !== undefined && this.ctx.now() - last < RENOTICE_MIN_GAP_MS) return
     this.renoticeAt.set(userId, this.ctx.now())

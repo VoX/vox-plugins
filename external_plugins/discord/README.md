@@ -134,6 +134,7 @@ reviewed decisions and the Phase 0 results are in [PLAN-voice-channels.md](./PLA
 | `voice_play` | Play a file under the voice media roots, or an https URL (public address at connect time, https-only redirects, ≤ 25 MB, downloaded in full when its turn comes, 60 s deadline). `volume` 0-2, `speed` 0.5-2 (pitch kept), `effects`, capped at 10 minutes of audio. `next: true` puts it first in the queue. It plays under the bot's voice; sounds queue one after another, and `interrupt` replaces the one playing. A queued item that does not start in 15 s or stalls for 10 s is skipped. |
 | `voice_adjust` | Change the `volume`, `speed` and/or `effects` of the sound playing now, from the next 20 ms on, without restarting it. Absolute values. Queued sounds keep their own. |
 | `voice_stop` | Stop and clear the queue: `what` is `speech`, `sounds` or `all` (default). `sound` skips: it ends only the sound playing now. |
+| `voice_ignore` | Stop hearing one person (`user_id`), and only that one, in every voice channel: nothing of theirs is transcribed or delivered and they cannot barge in. Ends by itself after `minutes` (default 60, at most 30 days); `permanent: true` lasts until `on: false`. Kept over restarts in `ignored.json` in the voice state dir; `voice_status` lists who, until when and the `reason`. Nobody else is affected and the person is not told; their own `/voice optout` is separate and stands. In the QA log their speech leaves who and how long, `dropped:ignored`, never words. |
 
 **Effects** (`effects: {"reverb": 0.3}`, any together, 0 = off): `pitch` -12 to 12 semitones, `bass` and `treble` -1 to 1, `reverb`,
 `echo`, `muffle`, `distort` and `spin` 0 to 1. A reverb or echo rings on after the sound ends (5 s at most).
@@ -182,7 +183,7 @@ file.
 `<QA dir>/voice-qa.jsonl` (0600, kept `DISCORD_VOICE_QA_DAYS`, default 30; saved reports in `<QA dir>/reports/` are
 kept as long). With `voice.qa: false` only session health and errors are written. The QA dir defaults to
 `~/.local/state/claude-voice/<BOT_SESSION_NAME>/` and is **refused inside any git work tree**; so is the voice state
-dir, `~/.local/state/claude-voice-state/<bot>/` (`optouts.json`, `voice.json` the rejoin marker, and `tmp/` for a
+dir, `~/.local/state/claude-voice-state/<bot>/` (`optouts.json`, `ignored.json`, `voice.json` the rejoin marker, and `tmp/` for a
 downloaded file while it plays). Report: `bun tools/voice-qa-report.ts --since 24h [--bot <name>] [--channel <id>]
 [--redact] [--flagged|--addressed] [--tz America/New_York] [--out <file>]` writes a timeline (every line starts with
 its record id, flagged lines are marked `⚑[n]`), totals and nine flags (missed, possible false negative, possible
