@@ -280,7 +280,7 @@ The key is read from its file on each call, sent only as the `x-goog-api-key` he
 | STT error / timeout | `dropped:stt_error`; 3 in a row → one `voice_event` |
 | TTS error | post the text in the text chat; return the error |
 | Notice post fails | leave; return the error |
-| Open mic / noise | 60 s cap; a user whose audio is > 80% non-speech gets one utterance per 30 s |
+| Open mic / noise | 60 s cap; a user whose audio is > 80% non-speech gets one utterance per 30 s; someone whose clips without pitch come back without words gets no more of those sent (0.9.13) |
 
 ### 2.9 Cost and latency
 

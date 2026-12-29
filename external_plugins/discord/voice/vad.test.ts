@@ -8,7 +8,7 @@ import { rmSync } from 'fs'
 import { makeHarness, flush, A, B, VC, type Harness } from './fakes.test-helper'
 import { loadVoiceLib } from './adapter'
 import { loadOpus } from './opus'
-import { VoiceGate, pcmDb } from './vad'
+import { PitchMeter, VoiceGate, hasPitch, pcmDb } from './vad'
 
 const dirs: string[] = []
 afterAll(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }) })
@@ -139,5 +139,125 @@ describe('staying put', () => {
     expect(await run({})).toContain('not in any voice channel')
     expect(await run({ DISCORD_VOICE_ALONE_MINUTES: '0' })).toContain('not in any voice channel')   // idle still applies
     expect(await run({ DISCORD_VOICE_ALONE_MINUTES: '0', DISCORD_VOICE_IDLE_MINUTES: '0' })).toContain('listening: everything')
+  })
+})
+
+// ── typing, or somebody talking ─────────────────────────────────────────────────────────────────────
+
+const F = 960
+/** A voice: a buzz of `hz` with its overtones, gliding a little. */
+const voice = (i: number, hz = 140): Int16Array => Int16Array.from({ length: F }, (_, k) => {
+  const t = (i * F + k) / 48_000, w = 2 * Math.PI * hz * t + 0.6 * Math.sin(2 * Math.PI * 3 * t)
+  return 2500 * (Math.sin(w) + 0.6 * Math.sin(2 * w) + 0.4 * Math.sin(3 * w) + 0.2 * Math.sin(5 * w))
+})
+/** Typing: every 120 ms a burst of noise that has died away 40 ms later. */
+let seed = 1
+const noise = () => { seed = (seed * 16807) % 2147483647; return seed / 1073741823.5 - 1 }
+const keys = (i: number): Int16Array => Int16Array.from({ length: F }, (_, k) => 9000 * noise() * Math.exp(-(((i * F + k) % 5760) / 480)))
+const measure = (frame: (i: number) => Int16Array, packets: number, m = new PitchMeter(), g = new VoiceGate()) => {
+  for (let i = 0; i < packets; i++) { const p = frame(i); m.push(p, g.push(pcmDb(p))) }
+  return m.take()
+}
+
+describe('pitch', () => {
+  test('a voice of any height has it; typing, noise and silence do not', () => {
+    for (const hz of [85, 140, 220, 330]) expect(measure(i => voice(i, hz), 50)).toBeGreaterThan(700)
+    expect(measure(keys, 250)).toBe(0)
+    expect(measure(() => Int16Array.from({ length: F }, () => 4000 * noise()), 250)).toBe(0)
+    expect(measure(() => new Int16Array(F), 50)).toBe(0)
+  })
+
+  test('counts from one take to the next, and longer packets count in full', () => {
+    const m = new PitchMeter(), g = new VoiceGate()
+    expect(measure(voice, 50, m, g)).toBeGreaterThan(700)
+    expect(m.take()).toBe(0)
+    for (let i = 0; i < 10; i++) m.push(Int16Array.from([0, 1, 2].flatMap(k => [...voice(3 * i + k)])), true)
+    expect(m.take()).toBeGreaterThan(500)
+  })
+
+  test('a blip is not a voice, and the longer the clip the more it takes', () => {
+    expect(measure(i => (i % 10 < 2 ? voice(i) : keys(i)), 250)).toBeLessThan(100)
+    expect(hasPitch(80, 600)).toBe(false); expect(hasPitch(100, 600)).toBe(true)
+    expect(hasPitch(300, 20_000)).toBe(false); expect(hasPitch(1200, 20_000)).toBe(true)
+  })
+})
+
+describe('an open mic beside a keyboard', () => {
+  // The second byte says what the packet sounds like: 1 = typing, 2 = a voice, anything else = silence.
+  const TYPING = Buffer.from([0xfc, 1]), VOICE = Buffer.from([0xfc, 2]), HUSH = Buffer.from([0xfc, 0])
+  const real = () => { let i = 0; return { decode: (p: Buffer) => { i++; return p[1] === 1 ? keys(i) : p[1] === 2 ? voice(i) : new Int16Array(F) }, close: () => {} } }
+  async function room(): Promise<Harness> { const x = await joined(); x.lib.decoder = real; return x }
+  /** One clip and what the transcriber answers, on a stream that never stops. */
+  async function clip(x: Harness, user: string, pkt: Buffer, answer: string, ms = 1000) {
+    x.gem.stt.push(answer); const before = x.gem.sttCalls
+    await send(x, user, pkt, ms); await send(x, user, HUSH, 1800); await flush()
+    if (x.gem.sttCalls === before) x.gem.stt.pop()
+    return x.gem.sttCalls > before
+  }
+
+  test('typing is sent until four came back without a word, then no more; talking still is', async () => {
+    const x = await room()
+    for (let i = 0; i < 4; i++) expect(await clip(x, A, TYPING, '')).toBe(true)
+    for (let i = 0; i < 20; i++) expect(await clip(x, A, TYPING, '')).toBe(false)
+    expect(outcomes(x).at(-1)).toBe('dropped:no_pitch')
+    expect(await clip(x, A, VOICE, 'is anyone there')).toBe(true)
+    await x.clock.advance(5000)
+    expect(delivered(x)).toEqual(['is anyone there'])
+    expect(x.kinds('utterance').at(-1)!.pitched_ms as number).toBeGreaterThan(500)
+  })
+
+  test('a sentence said while typing is heard', async () => {
+    const x = await room()
+    for (let i = 0; i < 6; i++) await clip(x, A, TYPING, '')
+    await send(x, A, TYPING, 4000)
+    expect(await clip(x, A, VOICE, 'one second', 1500)).toBe(true)
+  })
+
+  test('it is per person, and does not use up their minutes', async () => {
+    const x = await room()
+    for (let i = 0; i < 6; i++) await clip(x, A, TYPING, '')
+    expect(await clip(x, B, TYPING, '')).toBe(true)
+    const status = async () => String(await x.rt.callTool('voice_status', {})).match(/transcribed today: \S+/)![0]
+    const before = await status()
+    for (let i = 0; i < 10; i++) await clip(x, A, TYPING, '')
+    expect(await status()).toBe(before)
+  })
+
+  test('somebody who whispers keeps being heard: their clips without pitch have words in them', async () => {
+    const x = await room()
+    for (let i = 0; i < 12; i++) expect(await clip(x, A, TYPING, `whisper number ${i}`)).toBe(true)
+  })
+
+  test('right after an answer to them everything they say goes, a whispered yes too', async () => {
+    const x = await room()
+    for (let i = 0; i < 6; i++) await clip(x, A, TYPING, '')
+    expect(await clip(x, A, VOICE, 'tinyclaw is the server up')).toBe(true)
+    await x.clock.advance(3000)
+    await x.rt.callTool('voice_speak', { text: 'it is. want a restart?', to_user_id: A })
+    await flush(); x.lib.player.startPlaying(); x.lib.player.finishPlaying(900); await flush()
+    expect(await clip(x, A, TYPING, 'yes')).toBe(true)
+    await x.clock.advance(5 * 60_000)
+    expect(await clip(x, A, TYPING, '')).toBe(false)
+  })
+
+  test('one is sent again after ten minutes, and words in it end it', async () => {
+    const x = await room()
+    for (let i = 0; i < 5; i++) await clip(x, A, TYPING, '')
+    await x.clock.advance(10 * 60_000)
+    expect(await clip(x, A, TYPING, '')).toBe(true)
+    expect(await clip(x, A, TYPING, '')).toBe(false)
+    await x.clock.advance(10 * 60_000)
+    expect(await clip(x, A, TYPING, 'can you hear me whisper')).toBe(true)
+    await x.clock.advance(10 * 60_000)
+    expect(await clip(x, A, TYPING, 'and now')).toBe(true)
+    expect(await clip(x, A, TYPING, 'still me')).toBe(true)
+  })
+
+  test('without a decoder, or with packets it cannot read, nobody is taken for a keyboard', async () => {
+    for (const broken of [null, () => ({ decode: () => { throw new Error('bad packet') }, close: () => {} })]) {
+      const x = await room(); x.lib.decoder = broken
+      for (let i = 0; i < 4; i++) { x.gem.stt.push('words'); await send(x, A, TYPING, 1000); x.lib.conn.silence(A); await flush(); await x.clock.advance(3000) }
+      expect(outcomes(x)).not.toContain('dropped:no_pitch'); expect(x.kinds('utterance').every(u => !('pitched_ms' in u))).toBe(true)
+    }
   })
 })

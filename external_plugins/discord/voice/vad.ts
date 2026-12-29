@@ -25,6 +25,97 @@ export const MIN_VOICED_MS = 100
 export const PREROLL_PACKETS = 15
 export const TAIL_PACKETS = 10
 
+/**
+ * Pitch: what a voice has and a keyboard does not. Loudness cannot tell them apart (2026-12-29: of one open mic's
+ * 6,633 clips, 3,990 held no word, and typing stood as far above the floor as talking). A voice repeats itself every
+ * 2.5 to 14 ms and goes on doing so; a key click does not last long enough to.
+ *
+ * Measured through Opus at 64 kbit/s on ESC-50 and LibriSpeech, clips that hasPitch() takes for a voice: typing 2 of 40,
+ * a minute of it without a pause 1 of 14, mouse 1 of 16, footsteps 0 of 16; speech of 0.6 s 89%, of 1 s 98%, of 2 s 100%;
+ * 2 s said in the middle of 20 s of typing 90 to 95%, down to 65% where the keys are as loud as the voice.
+ * Whispering has none, so this alone never decides: see knownNoise() in session.ts.
+ */
+export const MIN_PITCHED_MS = 100
+/** In a long clip this share of its sound as well: a minute of typing finds 100 ms somewhere, a sentence said over it has far more. */
+export const MIN_PITCHED_SHARE = 0.02
+export function hasPitch(pitchedMs: number, voicedMs: number): boolean {
+  return pitchedMs >= Math.max(MIN_PITCHED_MS, MIN_PITCHED_SHARE * voicedMs)
+}
+/** How alike two stretches one period apart must be (1 = the same), and for how many packets on end. */
+const PITCH_ALIKE = 0.7, PITCH_RUN = 5
+/** A voice glides: from one packet to the next the period changes by no more than this share. */
+const PITCH_GLIDE = 0.15
+const FRAME = 960, DECIMATE = 6, HOP = FRAME / DECIMATE          // 20 ms at 48 kHz, looked at in 8 kHz
+const SPAN = 200, LAG_MIN = 20, LAG_MAX = 119                    // 25 ms compared with itself 2.5 to 15 ms later
+
+/** Adds up how long one speaker's audio had a steady pitch. One per stream; fed every packet, voiced or not. */
+export class PitchMeter {
+  private readonly buf = new Float32Array(2 * HOP)
+  private readonly alike = new Float32Array(LAG_MAX + 1)
+  private lag = 0
+  private run = 0
+  private total = 0
+
+  push(pcm: Int16Array, voiced: boolean): void {
+    for (let at = 0; at + FRAME <= pcm.length; at += FRAME) this.frame(pcm, at, voiced)
+  }
+
+  /** Milliseconds of steady pitch since the last call. */
+  take(): number {
+    this.endRun()
+    const ms = this.total * 20
+    this.total = 0
+    return ms
+  }
+
+  private endRun(): void {
+    if (this.run >= PITCH_RUN) this.total += this.run
+    this.run = 0
+  }
+
+  private frame(pcm: Int16Array, at: number, voiced: boolean): void {
+    const b = this.buf
+    b.copyWithin(0, HOP)
+    for (let i = 0; i < HOP; i++) {
+      let sum = 0
+      for (let j = 0; j < DECIMATE; j++) sum += pcm[at + i * DECIMATE + j]!
+      b[HOP + i] = sum / DECIMATE
+    }
+    if (!voiced) { this.endRun(); return }
+    this.compare()
+    // Whatever repeats after 7 ms repeats after 14 as well: stay with the period there was, or a voice falls apart in octaves.
+    let lag = this.run > 0 ? this.peak(this.lag * (1 - PITCH_GLIDE), this.lag * (1 + PITCH_GLIDE)) : 0
+    if (lag === 0) { this.endRun(); lag = this.peak(LAG_MIN, LAG_MAX) }
+    if (lag > 0) this.run++
+    this.lag = lag
+  }
+
+  /** How alike the last 25 ms are to themselves one lag later, for every lag a voice could have. */
+  private compare(): void {
+    const b = this.buf
+    let mean = 0
+    for (let i = 0; i < b.length; i++) mean += b[i]!
+    mean /= b.length
+    let here = 0
+    for (let i = 0; i < SPAN; i++) here += (b[i]! - mean) ** 2
+    for (let lag = LAG_MIN; lag <= LAG_MAX; lag++) {
+      let both = 0, there = 0
+      for (let i = 0; i < SPAN; i++) { const y = b[i + lag]! - mean; both += (b[i]! - mean) * y; there += y * y }
+      this.alike[lag] = both / Math.sqrt(here * there + 1)
+    }
+  }
+
+  /** The lag between `from` and `to` at which it repeats itself best, or 0 if it does not. */
+  private peak(from: number, to: number): number {
+    const r = this.alike
+    let best = 0
+    for (let lag = Math.max(LAG_MIN + 1, Math.ceil(from)); lag <= Math.min(LAG_MAX - 1, to); lag++) {
+      if (r[lag]! >= PITCH_ALIKE && r[lag]! > r[lag - 1]! && r[lag]! >= r[lag + 1]! && (best === 0 || r[lag]! > r[best]!)) best = lag
+    }
+    return best
+  }
+}
+
 /** Decodes one speaker's Opus packets to mono PCM. Stateful: one per stream. */
 export type PacketDecoder = { decode(pkt: Buffer): Int16Array; close(): void }
 

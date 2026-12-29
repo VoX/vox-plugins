@@ -36,7 +36,7 @@ import type { QaKind, QaLog } from './qa'
 import type { VoiceIdAllocator } from './ids'
 import { describeEffects, mergeEffects } from './effects'
 import type { DiscordSide, Mix, VConn, VMixer, VoiceLib, VPlayer, VReceiveStream, VResource } from './types'
-import { MIN_VOICED_MS, PREROLL_PACKETS, TAIL_PACKETS, VoiceGate, pcmDb, type PacketDecoder } from './vad'
+import { MIN_VOICED_MS, PREROLL_PACKETS, PitchMeter, TAIL_PACKETS, VoiceGate, hasPitch, pcmDb, type PacketDecoder } from './vad'
 
 export const MIN_UTTERANCE_MS = 400
 export const MAX_UTTERANCE_PACKETS = 3000          // 60 s of 20 ms frames
@@ -70,6 +70,11 @@ export const PLAY_START_TIMEOUT_MS = 15_000
 export const PLAY_STALL_MS = 10_000
 /** The open-mic throttle looks at this person's last results within this long. */
 export const NOISE_WINDOW_MS = 2 * 60_000
+/** Clips without pitch: how many answers in a row to go by, the share without words that settles it, and how often to ask again. */
+export const PITCHLESS_KEPT = 6
+export const PITCHLESS_NEEDED = 4
+export const PITCHLESS_NOISE_SHARE = 0.75
+export const PITCHLESS_ASK_AGAIN_MS = 10 * 60_000
 /** Echo: the bot's own voice heard through someone's open mic, within this long after it stopped speaking. */
 export const ECHO_TAIL_MS = 1_500
 export const ECHO_OVERLAP = 0.6
@@ -136,6 +141,10 @@ type OpenUtt = {
   /** Level metering for this stream; null = no decoder, every packet counts as voice. */
   decoder: PacketDecoder | null
   gate: VoiceGate
+  /** null = nothing to measure pitch in: no decoder, or a packet it could not read. */
+  pitch: PitchMeter | null
+  /** Steady pitch in this utterance, known once it is over; null = not measured. */
+  pitchedMs: number | null
   /** The stream is open but nobody has spoken since it opened or since the last utterance ended. */
   waiting: boolean
   /** Packets below the voice level since the last voiced one: kept only if speech resumes, or as a short lead-in/tail. */
@@ -257,6 +266,8 @@ export class VoiceSession {
   private sttFails = 0
   private firstSttFails = 0
   private noise = new Map<string, Array<{ at: number; bad: boolean }>>()
+  /** What came back for each person's last clips without pitch. */
+  private pitchless = new Map<string, Array<{ at: number; bad: boolean }>>()
   /** What the bot is saying or just said, for the echo guard. */
   private spoken: Array<{ responseId: string; text: string; from: number; to: number | null }> = []
   private widenErrorAt = -Infinity
@@ -544,7 +555,7 @@ export class VoiceSession {
     const now = this.ctx.now()
     const decoder = this.ctx.lib.createDecoder()
     const u: OpenUtt = { userId, stream, writer: new OggOpusWriter(), startedAt: now, lastPacketAt: now,
-      decoder, gate: new VoiceGate(), waiting: decoder !== null, quiet: [], voicedMs: 0, cut: 0, heardPackets: 0, preReady: 0, decryptError: null, discard: false, closed: false, botCheck: null }
+      decoder, gate: new VoiceGate(), pitch: decoder ? new PitchMeter() : null, pitchedMs: null, waiting: decoder !== null, quiet: [], voicedMs: 0, cut: 0, heardPackets: 0, preReady: 0, decryptError: null, discard: false, closed: false, botCheck: null }
     this.open.set(userId, u)
     const conn = this.conn
     stream.on('data', pkt => {
@@ -587,13 +598,17 @@ export class VoiceSession {
 
   private isVoice(u: OpenUtt, pkt: Buffer): boolean {
     if (!u.decoder) return true
-    try { return u.gate.push(pcmDb(u.decoder.decode(pkt))) } catch { return true }   // undecodable: let the transcriber judge
+    try {
+      const pcm = u.decoder.decode(pkt), voiced = u.gate.push(pcmDb(pcm))
+      u.pitch?.push(pcm, voiced)
+      return voiced
+    } catch { u.pitch = null; return true }   // undecodable: let the transcriber judge
   }
 
   /** End the current utterance but keep the stream: what follows on it becomes the next one. */
   private cutUtterance(u: OpenUtt): void {
     for (const q of u.quiet.slice(0, TAIL_PACKETS)) u.writer.push(q)
-    const seg: OpenUtt = { ...u, closed: true, botCheck: null }
+    const seg: OpenUtt = { ...u, pitchedMs: u.pitch?.take() ?? null, closed: true, botCheck: null }
     const end = this.ctx.now()
     const check = u.botCheck
     u.writer = new OggOpusWriter(); u.quiet = u.quiet.slice(-PREROLL_PACKETS)
@@ -648,6 +663,7 @@ export class VoiceSession {
     if (u.closed) return
     u.closed = true
     this.open.delete(u.userId)
+    u.pitchedMs = u.pitch?.take() ?? null
     try { u.decoder?.close() } catch {}
     if (u.discard) return   // a bot: never recorded, never transcribed
     if (u.waiting && u.cut > 0) return   // the silence after their last utterance: already accounted for
@@ -682,6 +698,7 @@ export class VoiceSession {
     else if (u.decryptError) outcome = 'dropped:decrypt'
     else if (silent) outcome = 'dropped:silence'
     else if (durationMs < MIN_UTTERANCE_MS) outcome = 'dropped:short'
+    else if (this.knownNoise(u)) outcome = 'dropped:no_pitch'
     else if (this.ctx.capReached()) outcome = 'dropped:cap'
     else if (this.ctx.userCapReached(u.userId)) outcome = 'dropped:user_cap'
     else if (this.noiseThrottled(u.userId)) outcome = 'dropped:noise'
@@ -689,7 +706,7 @@ export class VoiceSession {
     const audioName = audio && this.consent.qaAudio && this.consent.qa ? this.ctx.qa.saveAudio(id, audio) : null
     const base = { id, user_id: u.userId, user: this.ctx.discord.username(u.userId), start: iso(start), end: iso(end), duration_ms: durationMs }
     // An opted-out speaker leaves only what the plan allows: who, when, how long.
-    this.qa('utterance', outcome === 'dropped:optout_midway' ? base : { ...base, last_packet: iso(u.lastPacketAt), ...(u.decoder ? { voiced_ms: u.voicedMs, heard_ms: u.heardPackets * 20 } : {}), audio: audioName, pre_ready_dropped: u.preReady })
+    this.qa('utterance', outcome === 'dropped:optout_midway' ? base : { ...base, last_packet: iso(u.lastPacketAt), ...(u.decoder ? { voiced_ms: u.voicedMs, heard_ms: u.heardPackets * 20 } : {}), ...(u.pitchedMs === null ? {} : { pitched_ms: u.pitchedMs }), audio: audioName, pre_ready_dropped: u.preReady })
     if (outcome !== null) {
       this.qa('outcome', { id, user_id: u.userId, outcome })
       if (outcome === 'dropped:decrypt') this.noteDecryptError(u.decryptError!, id)
@@ -722,7 +739,7 @@ export class VoiceSession {
         try {
           const st = this.stopped()
           if (st) { this.qa('outcome', { id, user_id: u.userId, outcome: st }); return }
-          await this.transcribeOne(id, u.userId, start, u.lastPacketAt, audio!)
+          await this.transcribeOne(id, u.userId, start, u.lastPacketAt, audio!, u.pitchedMs !== null && !hasPitch(u.pitchedMs, u.voicedMs))
         } finally { finish(); this.planner.poke(u.userId) }
       },
     })
@@ -740,6 +757,24 @@ export class VoiceSession {
     if (n.length < 5) return false
     if (n.filter(x => x.bad).length / n.length <= 0.8) return false
     return now - n[n.length - 1]!.at < 30_000
+  }
+
+  /**
+   * An open mic beside a keyboard. A clip without pitch is typing, or somebody whispering: which of the two, this
+   * person's own clips without pitch have already said. Once those keep coming back without a word they are no longer
+   * sent, but for one now and then to see whether that still holds. A clip with a voice in it always goes, and so does
+   * whatever is said right after an answer to them.
+   */
+  private knownNoise(u: OpenUtt): boolean {
+    if (u.pitchedMs === null || hasPitch(u.pitchedMs, u.voicedMs)) return false
+    const seen = this.pitchless.get(u.userId) ?? []
+    if (seen.length < PITCHLESS_NEEDED || seen.filter(x => x.bad).length / seen.length < PITCHLESS_NOISE_SHARE) return false
+    if (this.followupUntil(u.userId) !== null) return false
+    return this.ctx.now() - seen[seen.length - 1]!.at < PITCHLESS_ASK_AGAIN_MS
+  }
+
+  private notePitchless(userId: string, bad: boolean): void {
+    this.pitchless.set(userId, [...(this.pitchless.get(userId) ?? []), { at: this.ctx.now(), bad }].slice(-PITCHLESS_KEPT))
   }
 
   private noteNoise(userId: string, bad: boolean): void {
@@ -780,7 +815,7 @@ export class VoiceSession {
     return l && this.ctx.now() - l.at <= LAST_ADDRESSED_TTL_MS ? l.userId : null
   }
 
-  private async transcribeOne(id: string, userId: string, start: number, end: number, audio: Buffer): Promise<void> {
+  private async transcribeOne(id: string, userId: string, start: number, end: number, audio: Buffer, pitchless: boolean): Promise<void> {
     let text: string, ms: number, model: string
     try {
       const c = this.ctx.config
@@ -823,6 +858,7 @@ export class VoiceSession {
       match_at: m.at, match_words: m.window ? m.window.split(' ').length : 0, words: m.words,
     })
     this.noteNoise(userId, cls === 'empty' || cls === 'noise')
+    if (pitchless && cls !== 'hallucination') this.notePitchless(userId, cls !== 'ok')
     if (cls !== 'ok') {
       this.qa('outcome', { id, user_id: userId, outcome: `dropped:${cls === 'empty' ? 'noise' : cls}` })
       return

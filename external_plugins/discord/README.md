@@ -409,6 +409,15 @@ without it.
 
 ## Changelog
 
+### 0.9.13 (2026-12-29): an open mic beside a keyboard
+
+- Typing no longer goes to the transcriber. Each clip's pitch is measured here (`voice/vad.ts`): a voice has one, key clicks
+  do not. Once four of somebody's clips without pitch came back without a word, those are `dropped:no_pitch`: not sent, not
+  counted against the daily minutes. One is tried again every 10 minutes.
+- Clips with a voice in them always go, from everybody. Whispering has no pitch either, but comes back with words, so
+  somebody who whispers is never taken for a keyboard.
+- The QA log has `pitched_ms` for every utterance. No audio is kept for any of this.
+
 ### 0.9.11 (2026-12-19): effects, and a queue that does not wait
 
 - `effects` on `voice_play` and `voice_adjust` (`voice/effects.ts`), all of them live.
