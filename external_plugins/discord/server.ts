@@ -3791,7 +3791,7 @@ async function handleInbound(msg: Message): Promise<void> {
 // so we don't hammer Discord's API when the set is unchanged. Global
 // registration takes ~10 min for clients to refresh autocomplete; that
 // cost is fine for low-cadence command set changes.
-const BASE_SLASH_COMMANDS = [
+const CLAUDE_SLASH_COMMANDS = [
   { name: 'status',  description: 'Show what the bot is currently working on', type: 1 },
   { name: 'usage',   description: 'Show this bot account\'s Claude usage limits (5h / 7d)', type: 1 },
   { name: 'dunk',    description: 'Silence this channel — bot stops forwarding messages to claude until /dedunk', type: 1,
@@ -3850,22 +3850,23 @@ const BASE_SLASH_COMMANDS = [
     ] },
 ] as const
 
-// With voice off this IS the base list, unchanged. With voice on: /voice, plus a `voice` option on /access.
 // Under another harness the account commands say whose account they mean, and /login takes no code.
 const HARNESS_SLASH_COMMANDS: Record<string, { name: string; description: string; type: number }> = {
   usage: { name: 'usage', description: `Show how much of this bot's ${HARNESS_NAME} plan is used`, type: 1 },
   login: { name: 'login', description: `Owner-only: sign this bot in to ${HARNESS_NAME} again`, type: 1 },
 }
 type SlashCommand = { readonly name: string; readonly description: string; readonly type: number; readonly options?: readonly unknown[] }
-const OWN_SLASH_COMMANDS: readonly SlashCommand[] = HARNESS_CMD
-  ? BASE_SLASH_COMMANDS.map(c => HARNESS_SLASH_COMMANDS[c.name] ?? c)
-  : BASE_SLASH_COMMANDS
-const SLASH_COMMANDS: readonly SlashCommand[] = voice && voiceMod
+const BASE_SLASH_COMMANDS: readonly SlashCommand[] = HARNESS_CMD
+  ? CLAUDE_SLASH_COMMANDS.map(c => HARNESS_SLASH_COMMANDS[c.name] ?? c)
+  : CLAUDE_SLASH_COMMANDS
+
+// With voice off this IS the base list, unchanged. With voice on: /voice, plus a `voice` option on /access.
+const SLASH_COMMANDS = voice && voiceMod
   ? [
-      ...OWN_SLASH_COMMANDS.map(c => (c.name === 'access' ? { ...c, options: [...(c.options ?? []), voiceMod!.ACCESS_VOICE_OPTION] } : c)),
+      ...BASE_SLASH_COMMANDS.map(c => (c.name === 'access' ? { ...c, options: [...(c.options ?? []), voiceMod!.ACCESS_VOICE_OPTION] } : c)),
       voiceMod.VOICE_SLASH_COMMAND,
     ]
-  : OWN_SLASH_COMMANDS
+  : BASE_SLASH_COMMANDS
 
 async function syncSlashCommands(appId: string): Promise<void> {
   try {
